@@ -374,6 +374,61 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "message": f"Значок #2021 сброшен для {who}",
         })
 
+    async def api_admin_user_badge(request: web.Request) -> web.Response:
+        body = await request.json()
+        admin_uid = check_admin(body)
+        if not admin_uid:
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+
+        target_uname = str(body.get("username", "")).lstrip("@").strip().lower()
+        action = str(body.get("action", "")).strip()
+        if not target_uname:
+            return web.json_response({"ok": False, "message": "Укажи @username игрока"})
+        if action not in ("grant", "revoke"):
+            return web.json_response({"ok": False, "message": "Неверное действие"})
+
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            return web.json_response({"ok": False, "message": f"Игрок @{target_uname} не найден"})
+
+        target_uid = int(row[0])
+
+        if action == "grant":
+            status, badges = award_user_badge(target_uid, EASTER_2021_BADGE_ID, deadline_ts=0)
+            if status == "already":
+                return web.json_response({
+                    "ok": True,
+                    "is_self": target_uid == admin_uid,
+                    "badges": badges,
+                    "message": f"У @{target_uname} уже есть значок «Архив #2021»",
+                })
+            try:
+                await bot.send_message(
+                    chat_id=target_uid,
+                    text="📼 Администратор выдал вам секретный значок <b>«Архив #2021»</b>! Посмотреть его можно в профиле.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            return web.json_response({
+                "ok": True,
+                "is_self": target_uid == admin_uid,
+                "badges": badges,
+                "message": f"Значок «Архив #2021» выдан игроку @{target_uname}",
+            })
+
+        badges = revoke_user_badge(target_uid, EASTER_2021_BADGE_ID)
+        return web.json_response({
+            "ok": True,
+            "is_self": target_uid == admin_uid,
+            "badges": badges,
+            "message": f"Значок «Архив #2021» забран у @{target_uname}",
+        })
+
     # ======================== СОЛО-РЕЖИМ «ПОП-ИТ» ========================
     async def api_popit_state(request: web.Request) -> web.Response:
         body = await request.json()
@@ -2154,6 +2209,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
     app.router.add_post("/api/admin/popit_preview", api_admin_popit_preview)
     app.router.add_post("/api/admin/reset_easter_2021", api_admin_reset_easter_2021)
+    app.router.add_post("/api/admin/user_badge", api_admin_user_badge)
     app.router.add_post("/api/admin/scratch_tickets", api_admin_scratch_tickets)
     app.router.add_post("/api/admin/scratch_extra", api_admin_scratch_extra)
     app.router.add_post("/api/admin/scratch_xray", api_admin_scratch_xray)
