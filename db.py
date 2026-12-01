@@ -61,7 +61,7 @@ def init_db() -> None:
     """)
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('maintenance_mode', '0')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('update_mode', '0')")
-    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ui_public_version', 'v1')")
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ui_public_version', 'v2')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ui_admin_version', 'v2')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('event_snowflakes_enabled', '1')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('avalanche_history_reset_at', '0')")
@@ -261,7 +261,7 @@ def get_system_modes() -> dict:
     return {
         "maintenance": rows.get("maintenance_mode", "0") == "1",
         "update": rows.get("update_mode", "0") == "1",
-        "ui_public_version": rows.get("ui_public_version", "v1"),
+        "ui_public_version": rows.get("ui_public_version", "v2"),
         "ui_admin_version": rows.get("ui_admin_version", "v2"),
         "event_snowflakes_enabled": rows.get("event_snowflakes_enabled", "1") == "1",
         "avalanche_history_reset_at": int(rows.get("avalanche_history_reset_at", "0") or "0"),
@@ -298,7 +298,7 @@ def resolve_user_ui_version(uid: int, modes: dict | None = None) -> str:
     m = modes or get_system_modes()
     if uid in ADMIN_IDS:
         return m.get("ui_admin_version", "v2")
-    return m.get("ui_public_version", "v1")
+    return m.get("ui_public_version", "v2")
 
 
 def is_event_unlocked_for_user(uid: int, now_ts: int | None = None) -> bool:

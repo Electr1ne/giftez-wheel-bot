@@ -1708,6 +1708,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Доступ запрещён"}, status=403)
         target_uname = str(body.get("username", "")).lstrip("@").strip().lower()
         delta = int(body.get("delta", 0) or 0)
+        withdrawable = bool(body.get("withdrawable", False))
         if not target_uname or delta == 0:
             return web.json_response({"ok": False, "message": "Укажи @username и количество звёзд"})
 
@@ -1721,21 +1722,49 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
         target_uid, old_bal, old_wag = int(row[0]), int(row[1]), int(row[2])
         new_bal = max(0, old_bal + delta)
-        new_wag = min(new_bal, old_wag)
+        if delta > 0:
+            new_wag = old_wag if withdrawable else (old_wag + delta)
+        else:
+            new_wag = min(new_bal, old_wag)
+
         cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_bal, new_wag, target_uid))
         conn.commit()
         conn.close()
 
+        balances = compute_user_balances(new_bal, new_wag)
         try:
-            sign_str = f"+{delta}" if delta > 0 else f"{delta}"
-            await bot.send_message(
-                chat_id=target_uid,
-                text=f"⭐ Администратор изменил ваш баланс GiftezUp: {sign_str} ★ (текущий баланс: {new_bal} ★).",
-            )
+            if delta > 0:
+                mode_note = (
+                    " (доступны сразу к выводу)"
+                    if withdrawable
+                    else " (только для ставок и открытия кейсов)"
+                )
+                msg_text = (
+                    f"⭐ Администратор начислил вам +{delta} ★{mode_note}.\n"
+                    f"Текущий баланс: {balances['stars_balance']} ★ (доступно к выводу: {balances['withdrawable_stars']} ★)."
+                )
+            else:
+                msg_text = (
+                    f"⭐ Администратор изменил ваш баланс GiftezUp: {delta} ★ "
+                    f"(текущий баланс: {balances['stars_balance']} ★)."
+                )
+            await bot.send_message(chat_id=target_uid, text=msg_text)
         except Exception:
             pass
 
-        return web.json_response({"ok": True, "message": f"Баланс @{target_uname} обновлён: {new_bal} ★", "stars_balance": new_bal})
+        type_label = "с выводом" if withdrawable else "на ставки/кейсы"
+        res_msg = (
+            f"Выдано +{delta} ★ ({type_label}) игроку @{target_uname}. Баланс: {balances['stars_balance']} ★ (к выводу: {balances['withdrawable_stars']} ★)"
+            if delta > 0
+            else f"Баланс @{target_uname} обновлён: {balances['stars_balance']} ★"
+        )
+        return web.json_response({
+            "ok": True,
+            "message": res_msg,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+        })
 
     async def api_admin_reset_user_timer(request: web.Request) -> web.Response:
         body = await request.json()

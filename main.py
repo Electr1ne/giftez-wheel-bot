@@ -63,7 +63,7 @@ async def cors_middleware(request: web.Request, handler):
 
 def build_admin_kb(modes: dict) -> InlineKeyboardMarkup:
     adm_v = modes.get("ui_admin_version", "v2")
-    pub_v = modes.get("ui_public_version", "v1")
+    pub_v = modes.get("ui_public_version", "v2")
     adm_label = "👁 Мой вид: Новый (v2)" if adm_v == "v2" else "👁 Мой вид: Старый (v1)"
     pub_label = "🌍 Для всех: Новый (v2)" if pub_v == "v2" else "🌍 Для всех: Старый (v1)"
     rows = [
@@ -182,8 +182,7 @@ async def cmd_admin(message: Message) -> None:
     await message.answer(
         "⚙️ Пульт управления версиями дизайна GiftezUp:\n"
         f"• Твой вид (ADMIN): <b>{modes['ui_admin_version'].upper()}</b>\n"
-        f"• Вид для всех игроков: <b>{modes['ui_public_version'].upper()}</b>\n"
-        "• Новые кейсы и ивент откроются: <b>1 декабря 00:00 МСК (UTC+3)</b>",
+        f"• Вид для всех игроков: <b>{modes['ui_public_version'].upper()}</b>",
         parse_mode="HTML",
         reply_markup=build_admin_kb(modes),
     )
@@ -226,8 +225,7 @@ async def on_toggle_ui_cb(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         "⚙️ Пульт управления версиями дизайна GiftezUp:\n"
         f"• Твой вид (ADMIN): <b>{new_modes['ui_admin_version'].upper()}</b>\n"
-        f"• Вид для всех игроков: <b>{new_modes['ui_public_version'].upper()}</b>\n"
-        "• Новые кейсы и ивент откроются: <b>1 декабря 00:00 МСК (UTC+3)</b>",
+        f"• Вид для всех игроков: <b>{new_modes['ui_public_version'].upper()}</b>",
         parse_mode="HTML",
         reply_markup=build_admin_kb(new_modes),
     )
@@ -434,6 +432,7 @@ async def on_admin_done_claim(callback: CallbackQuery) -> None:
 
 async def on_startup(app: web.Application) -> None:
     init_db()
+    set_ui_version("public", "v2")
     await bot.delete_webhook(drop_pending_updates=False)
     app["bot_task"] = asyncio.create_task(
         dp.start_polling(
