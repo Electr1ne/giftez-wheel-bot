@@ -31,6 +31,9 @@ from config import (
     WITHDRAW_PACKS,
 )
 from db import (
+    EASTER_2021_BADGE_ID,
+    EASTER_2021_DEADLINE_TS,
+    award_user_badge,
     check_admin,
     create_user_idea,
     delete_or_hide_user_idea,
@@ -38,13 +41,17 @@ from db import (
     get_admin_ideas,
     get_all_user_ids,
     get_system_modes,
+    get_user_badges,
     get_user_idea_cooldown,
     get_user_ideas,
     is_case_visible_for_user,
     is_event_unlocked_for_user,
+    is_preview_unlocked_for_user,
     mark_request_done,
     resolve_user_ui_version,
     review_user_idea,
+    revoke_user_badge,
+    set_popit_preview,
     set_system_mode,
     set_ui_version,
     verify_init_data,
@@ -59,13 +66,17 @@ from game_logic import (
     finalize_pending_drop_in_db,
     generate_scratch_cells,
     get_or_create_scratch_ticket,
+    get_popit_state_in_db,
     is_snowflakes_active_in_db,
+    popit_cashout_in_db,
+    popit_step_in_db,
     roll_from_pool,
     roll_smart_avalanche_crash,
     scratch_decline_extra_in_db,
     scratch_reveal_cell_in_db,
     scratch_use_bonus_extra_attempt_in_db,
     scratch_use_bonus_ticket_in_db,
+    start_popit_game_in_db,
     suggest_nearest_withdraw_amounts,
     sync_shared_avalanche_round,
 )
@@ -218,6 +229,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         sub_ok = await is_channel_subscribed(bot, uid, force_refresh=False)
         modes = get_system_modes()
         ui_version = resolve_user_ui_version(uid, modes)
+        preview_unlocked = is_preview_unlocked_for_user(uid, modes)
+        badges = get_user_badges(uid)
         now = int(time.time())
 
         conn = sqlite3.connect(DB_PATH)
@@ -265,6 +278,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "is_admin": uid in ADMIN_IDS,
             "system_modes": modes,
             "ui_version": ui_version,
+            "preview_unlocked": preview_unlocked,
+            "badges": badges,
+            "easter_2021_deadline_ts": EASTER_2021_DEADLINE_TS,
             "event_start_ts": EVENT_START_TS,
             "event_end_ts": EVENT_END_TS,
             "event_unlocked": is_event_unlocked_for_user(uid, now),
@@ -281,6 +297,245 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "upgrade_targets": list(GIFTS_CATALOG.values()),
             "withdraw_packs": WITHDRAW_PACKS,
         })
+
+    # ======================== ПАСХАЛКА 2021 (КАССЕТА) ========================
+    async def api_easter_2021(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+
+        uid = int(tg_user["id"])
+        clean_uname = (tg_user.get("username") or "").lstrip("@").strip()
+        first_name = (tg_user.get("first_name") or "").strip()
+        ensure_user(uid, clean_uname, first_name)
+
+        code_val = str(body.get("code", "")).strip()
+        if code_val != "2021":
+            return web.json_response({"ok": False, "message": "Неверный код"})
+
+        status, badges = award_user_badge(uid, EASTER_2021_BADGE_ID, EASTER_2021_DEADLINE_TS)
+        if status == "granted":
+            who_label = f"@{html.escape(clean_uname)}" if clean_uname else html.escape(first_name or "Игрок")
+            admin_msg = (
+                f"📼 <b>Пасхалка #2021 разгадана!</b>\n"
+                f"• Игрок: {who_label} (ID: <code>{uid}</code>)\n"
+                f"• Получен секретный значок <b>«Архив #2021»</b>"
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await bot.send_message(chat_id=admin_id, text=admin_msg, parse_mode="HTML")
+                except Exception as e:
+                    print(f"[easter_2021_admin] Ошибка отправки админу {admin_id}: {e}")
+
+            return web.json_response({
+                "ok": True,
+                "status": "granted",
+                "badges": badges,
+                "message": "📼 Кассета перемотана на 2021-й... Воспроизведение начнётся 01.01 в 00:00.",
+            })
+        if status == "already":
+            return web.json_response({
+                "ok": True,
+                "status": "already",
+                "badges": badges,
+                "message": "📼 Эта кассета уже в твоём архиве. Осталось дождаться 01.01 00:00...",
+            })
+        return web.json_response({
+            "ok": False,
+            "status": "expired",
+            "badges": badges,
+            "message": "Приём кассеты закрыт 1 января в 00:00.",
+        })
+
+    async def api_admin_reset_easter_2021(request: web.Request) -> web.Response:
+        body = await request.json()
+        admin_uid = check_admin(body)
+        if not admin_uid:
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+
+        target_uname = str(body.get("username", "")).lstrip("@").strip().lower()
+        target_uid = admin_uid
+        if target_uname:
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.cursor()
+            cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
+            row = cur.fetchone()
+            conn.close()
+            if not row:
+                return web.json_response({"ok": False, "message": f"Игрок @{target_uname} не найден"})
+            target_uid = int(row[0])
+
+        badges = revoke_user_badge(target_uid, EASTER_2021_BADGE_ID)
+        who = f"@{target_uname}" if target_uname else "себя"
+        return web.json_response({
+            "ok": True,
+            "badges": badges,
+            "message": f"Значок #2021 сброшен для {who}",
+        })
+
+    # ======================== СОЛО-РЕЖИМ «ПОП-ИТ» ========================
+    async def api_popit_state(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        if not is_preview_unlocked_for_user(uid):
+            return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
+
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+        conn = sqlite3.connect(DB_PATH)
+        game = get_popit_state_in_db(conn, uid)
+        cur = conn.cursor()
+        cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+        r_u = cur.fetchone() or (0, 0)
+        conn.close()
+
+        balances = compute_user_balances(int(r_u[0]), int(r_u[1]))
+        return web.json_response({
+            "ok": True,
+            "game": game,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+        })
+
+    async def api_popit_start(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        if not is_preview_unlocked_for_user(uid):
+            return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
+
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+        grid_size = int(body.get("grid_size", 5) or 5)
+        bombs_count = int(body.get("bombs_count", 3) or 3)
+        bet_stars = int(body.get("bet_stars", 1) or 1)
+
+        conn = sqlite3.connect(DB_PATH)
+        conn.isolation_level = None
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            ok, msg, game = start_popit_game_in_db(conn, uid, grid_size, bombs_count, bet_stars)
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_u = cur.fetchone() or (0, 0)
+            if conn.in_transaction:
+                cur.execute("COMMIT")
+        except Exception as e:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
+            conn.close()
+            return web.json_response({"ok": False, "message": f"Ошибка запуска: {e}"})
+
+        conn.close()
+        balances = compute_user_balances(int(r_u[0]), int(r_u[1]))
+        return web.json_response({
+            "ok": ok,
+            "message": msg,
+            "game": game,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+        })
+
+    async def api_popit_step(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        if not is_preview_unlocked_for_user(uid):
+            return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
+
+        cell_index = int(body.get("cell_index", -1))
+        conn = sqlite3.connect(DB_PATH)
+        conn.isolation_level = None
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            ok, msg, game = popit_step_in_db(conn, uid, cell_index)
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_u = cur.fetchone() or (0, 0)
+            if conn.in_transaction:
+                cur.execute("COMMIT")
+        except Exception as e:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
+            conn.close()
+            return web.json_response({"ok": False, "message": f"Ошибка хода: {e}"})
+
+        conn.close()
+        balances = compute_user_balances(int(r_u[0]), int(r_u[1]))
+        return web.json_response({
+            "ok": ok,
+            "message": msg,
+            "game": game,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+        })
+
+    async def api_popit_cashout(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        if not is_preview_unlocked_for_user(uid):
+            return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
+
+        conn = sqlite3.connect(DB_PATH)
+        conn.isolation_level = None
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            ok, msg, game = popit_cashout_in_db(conn, uid)
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_u = cur.fetchone() or (0, 0)
+            if conn.in_transaction:
+                cur.execute("COMMIT")
+        except Exception as e:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
+            conn.close()
+            return web.json_response({"ok": False, "message": f"Ошибка вывода: {e}"})
+
+        conn.close()
+        balances = compute_user_balances(int(r_u[0]), int(r_u[1]))
+        return web.json_response({
+            "ok": ok,
+            "message": msg,
+            "game": game,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+        })
+
+    async def api_admin_popit_preview(request: web.Request) -> web.Response:
+        body = await request.json()
+        uid = check_admin(body)
+        if not uid:
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+        scope = str(body.get("scope", "")).strip()
+        enabled = bool(body.get("enabled", False))
+        try:
+            modes = set_popit_preview(scope, enabled)
+            return web.json_response({
+                "ok": True,
+                "system_modes": modes,
+                "preview_unlocked": is_preview_unlocked_for_user(uid, modes),
+                "message": (
+                    f"Моё превью «Поп-ит»: {'ВКЛ' if enabled else 'ВЫКЛ'}"
+                    if scope == "admin"
+                    else f"Режим «Поп-ит» для всех: {'ВКЛ' if enabled else 'ВЫКЛ'}"
+                ),
+            })
+        except ValueError:
+            return web.json_response({"ok": False, "message": "Неверные параметры превью"}, status=400)
 
     async def api_check_sub(request: web.Request) -> web.Response:
         body = await request.json()
@@ -1866,6 +2121,11 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         return web.json_response({"ok": True, "sent": sent_count, "failed": failed_count, "total": len(user_ids)})
 
     app.router.add_post("/api/state", api_state)
+    app.router.add_post("/api/easter/2021", api_easter_2021)
+    app.router.add_post("/api/popit/state", api_popit_state)
+    app.router.add_post("/api/popit/start", api_popit_start)
+    app.router.add_post("/api/popit/step", api_popit_step)
+    app.router.add_post("/api/popit/cashout", api_popit_cashout)
     app.router.add_post("/api/check_sub", api_check_sub)
     app.router.add_post("/api/create_topup_invoice", api_create_topup_invoice)
     app.router.add_post("/api/bonus/scratch/state", api_bonus_scratch_state)
@@ -1892,6 +2152,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
     app.router.add_post("/api/admin/ideas/review", api_admin_ideas_review)
     app.router.add_post("/api/admin/ideas/delete", api_admin_ideas_delete)
 
+    app.router.add_post("/api/admin/popit_preview", api_admin_popit_preview)
+    app.router.add_post("/api/admin/reset_easter_2021", api_admin_reset_easter_2021)
     app.router.add_post("/api/admin/scratch_tickets", api_admin_scratch_tickets)
     app.router.add_post("/api/admin/scratch_extra", api_admin_scratch_extra)
     app.router.add_post("/api/admin/scratch_xray", api_admin_scratch_xray)

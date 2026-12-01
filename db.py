@@ -16,6 +16,11 @@ from config import (
 IDEA_COOLDOWN_NORMAL_SEC = 30 * 60
 IDEA_COOLDOWN_REJECTED_SEC = 24 * 60 * 60
 
+# 01.01.2027 00:00:00 МСК (UTC+3) = 2026-12-31 21:00:00 UTC
+EASTER_2021_DEADLINE_TS = 1798750800
+EASTER_2021_BADGE_ID = "retro_2021"
+EASTER_2021_BADGE_ICON = "./badge.png"
+
 
 def init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
@@ -34,7 +39,8 @@ def init_db() -> None:
             sub_cached INTEGER DEFAULT 0,
             sub_checked_at INTEGER DEFAULT 0,
             event_points INTEGER DEFAULT 0,
-            event_claimed_stage INTEGER DEFAULT 0
+            event_claimed_stage INTEGER DEFAULT 0,
+            badges_json TEXT DEFAULT '[]'
         )
     """)
 
@@ -48,6 +54,7 @@ def init_db() -> None:
         "ALTER TABLE users ADD COLUMN sub_checked_at INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN event_points INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN event_claimed_stage INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN badges_json TEXT DEFAULT '[]'",
     ]:
         col_name = col_sql.split("ADD COLUMN ")[1].split()[0]
         if col_name not in existing_cols:
@@ -66,6 +73,24 @@ def init_db() -> None:
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('event_snowflakes_enabled', '1')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('avalanche_history_reset_at', '0')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('admin_scratch_xray', '0')")
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('popit_preview_admin', '0')")
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('popit_preview_public', '0')")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS popit_games (
+            user_id INTEGER PRIMARY KEY,
+            grid_size INTEGER NOT NULL DEFAULT 5,
+            bombs_count INTEGER NOT NULL DEFAULT 3,
+            bet_stars INTEGER NOT NULL DEFAULT 1,
+            bombs_json TEXT NOT NULL DEFAULT '[]',
+            opened_json TEXT NOT NULL DEFAULT '[]',
+            current_mult REAL NOT NULL DEFAULT 1.0,
+            status TEXT NOT NULL DEFAULT 'playing',
+            payout INTEGER NOT NULL DEFAULT 0,
+            hit_bomb_index INTEGER NOT NULL DEFAULT -1,
+            created_at INTEGER NOT NULL DEFAULT 0
+        )
+    """)
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS case_stock (
@@ -252,7 +277,7 @@ def get_system_modes() -> dict:
         WHERE key IN (
             'maintenance_mode', 'update_mode', 'ui_public_version',
             'ui_admin_version', 'event_snowflakes_enabled', 'avalanche_history_reset_at',
-            'admin_scratch_xray'
+            'admin_scratch_xray', 'popit_preview_admin', 'popit_preview_public'
         )
         """
     )
@@ -266,6 +291,8 @@ def get_system_modes() -> dict:
         "event_snowflakes_enabled": rows.get("event_snowflakes_enabled", "1") == "1",
         "avalanche_history_reset_at": int(rows.get("avalanche_history_reset_at", "0") or "0"),
         "admin_scratch_xray": rows.get("admin_scratch_xray", "0") == "1",
+        "popit_preview_admin": rows.get("popit_preview_admin", "0") == "1",
+        "popit_preview_public": rows.get("popit_preview_public", "0") == "1",
     }
 
 
@@ -281,6 +308,29 @@ def set_system_mode(mode: str, enabled: bool) -> dict:
     conn.commit()
     conn.close()
     return get_system_modes()
+
+
+def set_popit_preview(scope: str, enabled: bool) -> dict:
+    if scope not in ("admin", "public"):
+        raise ValueError("Invalid preview scope")
+    db_key = "popit_preview_admin" if scope == "admin" else "popit_preview_public"
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+        (db_key, "1" if enabled else "0"),
+    )
+    conn.commit()
+    conn.close()
+    return get_system_modes()
+
+
+def is_preview_unlocked_for_user(uid: int, modes: dict | None = None) -> bool:
+    m = modes or get_system_modes()
+    if m.get("popit_preview_public", False):
+        return True
+    if int(uid) in ADMIN_IDS and m.get("popit_preview_admin", False):
+        return True
+    return False
 
 
 def set_ui_version(scope: str, version: str) -> dict:
@@ -319,6 +369,78 @@ def is_case_visible_for_user(cfg: dict, uid: int, now_ts: int) -> bool:
     return is_event_unlocked_for_user(uid, now_ts)
 
 
+def _parse_badges_raw(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        arr = json.loads(raw)
+        if isinstance(arr, list):
+            return [str(x) for x in arr if x]
+    except Exception:
+        pass
+    return []
+
+
+def get_user_badges(user_id: int) -> list[str]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COALESCE(badges_json, '[]') FROM users WHERE user_id = ?", (int(user_id),))
+    row = cur.fetchone()
+    conn.close()
+    return _parse_badges_raw(row[0] if row else "[]")
+
+
+def award_user_badge(
+    user_id: int,
+    badge_id: str = EASTER_2021_BADGE_ID,
+    deadline_ts: int = EASTER_2021_DEADLINE_TS,
+) -> tuple[str, list[str]]:
+    """
+    Возвращает (status, badges):
+    - 'granted' — значок выдан впервые;
+    - 'already' — значок уже есть у игрока;
+    - 'expired' — срок выдачи истёк (после 01.01.2027 00:00 МСК).
+    """
+    now = int(time.time())
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COALESCE(badges_json, '[]') FROM users WHERE user_id = ?", (int(user_id),))
+    row = cur.fetchone()
+    badges = _parse_badges_raw(row[0] if row else "[]")
+
+    if badge_id in badges:
+        conn.close()
+        return "already", badges
+
+    if deadline_ts > 0 and now >= deadline_ts:
+        conn.close()
+        return "expired", badges
+
+    badges.append(badge_id)
+    cur.execute(
+        "UPDATE users SET badges_json = ? WHERE user_id = ?",
+        (json.dumps(badges, ensure_ascii=False), int(user_id)),
+    )
+    conn.commit()
+    conn.close()
+    return "granted", badges
+
+
+def revoke_user_badge(user_id: int, badge_id: str = EASTER_2021_BADGE_ID) -> list[str]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COALESCE(badges_json, '[]') FROM users WHERE user_id = ?", (int(user_id),))
+    row = cur.fetchone()
+    badges = [b for b in _parse_badges_raw(row[0] if row else "[]") if b != badge_id]
+    cur.execute(
+        "UPDATE users SET badges_json = ? WHERE user_id = ?",
+        (json.dumps(badges, ensure_ascii=False), int(user_id)),
+    )
+    conn.commit()
+    conn.close()
+    return badges
+
+
 def ensure_user(user_id: int, username: str, first_name: str) -> None:
     clean_uname = (username or "").lstrip("@").strip()
     conn = sqlite3.connect(DB_PATH)
@@ -331,9 +453,9 @@ def ensure_user(user_id: int, username: str, first_name: str) -> None:
             INSERT INTO users (
                 user_id, username, first_name, last_free_spin, reminded_24h,
                 stars_balance, wager_left, total_spins, sub_cached, sub_checked_at,
-                event_points, event_claimed_stage
+                event_points, event_claimed_stage, badges_json
             )
-            VALUES (?, ?, ?, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+            VALUES (?, ?, ?, 0, 1, 0, 0, 0, 0, 0, 0, 0, '[]')
             """,
             (user_id, clean_uname, first_name),
         )

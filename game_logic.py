@@ -17,7 +17,14 @@ from config import (
     SCRATCH_EXTRA_ATTEMPT_PRICE,
     SCRATCH_FREE_ATTEMPTS,
 )
-from db import is_case_visible_for_user, is_event_unlocked_for_user
+from db import _parse_badges_raw, is_case_visible_for_user, is_event_unlocked_for_user
+
+POPIT_GRID_LIMITS = {
+    3: {"cells": 9, "min_bombs": 1, "max_bombs": 8},
+    5: {"cells": 25, "min_bombs": 3, "max_bombs": 24},
+    10: {"cells": 100, "min_bombs": 5, "max_bombs": 99},
+}
+POPIT_RTP = 0.96
 
 
 def compute_user_balances(stars_balance: int, wager_left: int) -> dict:
@@ -743,7 +750,14 @@ def sync_shared_avalanche_round(conn: sqlite3.Connection, auto_commit: bool = Tr
     )
 
     cur.execute(
-        "SELECT user_id, username, bet_stars, status, cashout_mult, payout FROM avalanche_bets WHERE round_id = ? ORDER BY id DESC",
+        """
+        SELECT b.user_id, b.username, b.bet_stars, b.status, b.cashout_mult, b.payout,
+               COALESCE(u.badges_json, '[]')
+        FROM avalanche_bets b
+        LEFT JOIN users u ON u.user_id = b.user_id
+        WHERE b.round_id = ?
+        ORDER BY b.id DESC
+        """,
         (round_id,),
     )
     players = [
@@ -754,6 +768,7 @@ def sync_shared_avalanche_round(conn: sqlite3.Connection, auto_commit: bool = Tr
             "status": p[3],
             "cashout_mult": float(p[4]),
             "payout": int(p[5]),
+            "badges": _parse_badges_raw(p[6]),
         }
         for p in cur.fetchall()
     ]
@@ -777,3 +792,261 @@ def sync_shared_avalanche_round(conn: sqlite3.Connection, auto_commit: bool = Tr
         "history": history,
         "history_reset_at": reset_at,
     }
+
+
+# =========================================================
+# СОЛО-РЕЖИМ «ПОП-ИТ» (3x3, 5x5, 10x10)
+# =========================================================
+def compute_popit_multiplier(total_cells: int, bombs_count: int, opened_count: int) -> float:
+    if opened_count <= 0:
+        return 1.0
+    safe_total = total_cells - bombs_count
+    if opened_count > safe_total or safe_total <= 0:
+        return 1.0
+
+    prob = 1.0
+    for i in range(opened_count):
+        prob *= (safe_total - i) / float(total_cells - i)
+
+    if prob <= 0:
+        return 1.0
+    raw_mult = POPIT_RTP / prob
+    return round(max(1.01, raw_mult), 2)
+
+
+def _format_popit_public_state(row: tuple | None) -> dict | None:
+    if not row:
+        return None
+    (
+        _uid,
+        grid_size,
+        bombs_count,
+        bet_stars,
+        bombs_json,
+        opened_json,
+        current_mult,
+        status,
+        payout,
+        hit_bomb_index,
+        _created_at,
+    ) = row
+
+    g_size = int(grid_size)
+    b_cnt = int(bombs_count)
+    bet = int(bet_stars)
+    opened = [int(x) for x in json.loads(opened_json or "[]")]
+    st = str(status or "playing")
+    cur_m = float(current_mult or 1.0)
+    total_cells = g_size * g_size
+    safe_total = max(0, total_cells - b_cnt)
+
+    bombs_revealed = [int(x) for x in json.loads(bombs_json or "[]")] if st in ("won", "lost") else []
+    next_mult = (
+        compute_popit_multiplier(total_cells, b_cnt, len(opened) + 1)
+        if (st == "playing" and len(opened) < safe_total)
+        else cur_m
+    )
+    can_cashout = st == "playing" and len(opened) > 0
+    cashout_payout = max(1, int(round(bet * cur_m))) if can_cashout else 0
+
+    return {
+        "grid_size": g_size,
+        "total_cells": total_cells,
+        "bombs_count": b_cnt,
+        "safe_total": safe_total,
+        "bet_stars": bet,
+        "opened": opened,
+        "bombs": bombs_revealed,
+        "current_mult": cur_m,
+        "next_mult": next_mult,
+        "can_cashout": can_cashout,
+        "cashout_payout": cashout_payout,
+        "status": st,  # 'playing' | 'won' | 'lost'
+        "payout": int(payout or 0),
+        "hit_bomb_index": int(hit_bomb_index if hit_bomb_index is not None else -1),
+    }
+
+
+def get_popit_state_in_db(conn: sqlite3.Connection, uid: int) -> dict | None:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT user_id, grid_size, bombs_count, bet_stars, bombs_json, opened_json,
+               current_mult, status, payout, hit_bomb_index, created_at
+        FROM popit_games
+        WHERE user_id = ?
+        """,
+        (int(uid),),
+    )
+    return _format_popit_public_state(cur.fetchone())
+
+
+def start_popit_game_in_db(
+    conn: sqlite3.Connection,
+    uid: int,
+    grid_size: int,
+    bombs_count: int,
+    bet_stars: int,
+) -> tuple[bool, str, dict | None]:
+    g_size = int(grid_size)
+    if g_size not in POPIT_GRID_LIMITS:
+        return False, "Выбери поле 3×3, 5×5 или 10×10", None
+
+    limits = POPIT_GRID_LIMITS[g_size]
+    total_cells = limits["cells"]
+    b_cnt = int(bombs_count)
+    if b_cnt < limits["min_bombs"] or b_cnt > limits["max_bombs"]:
+        return (
+            False,
+            f"Для поля {g_size}×{g_size} можно выбрать от {limits['min_bombs']} до {limits['max_bombs']} ловушек",
+            None,
+        )
+
+    bet = int(bet_stars)
+    if bet < 1 or bet > 10000:
+        return False, "Ставка от 1 до 10 000 ★", None
+
+    cur = conn.cursor()
+    cur.execute("SELECT status FROM popit_games WHERE user_id = ?", (int(uid),))
+    existing = cur.fetchone()
+    if existing and str(existing[0]) == "playing":
+        return False, "Сначала заверши или забери текущую партию", get_popit_state_in_db(conn, uid)
+
+    cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (int(uid),))
+    u_row = cur.fetchone()
+    if not u_row:
+        return False, "Пользователь не найден", None
+
+    bal, wag = int(u_row[0]), int(u_row[1])
+    if bal < bet:
+        return False, "Недостаточно звёзд на балансе", None
+
+    new_bal = bal - bet
+    new_wag = max(0, wag - bet)
+    cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_bal, new_wag, int(uid)))
+    add_event_points_from_stars(conn, int(uid), bet)
+
+    bombs = sorted(random.sample(range(total_cells), b_cnt))
+    now = int(time.time())
+    cur.execute(
+        """
+        INSERT OR REPLACE INTO popit_games (
+            user_id, grid_size, bombs_count, bet_stars, bombs_json, opened_json,
+            current_mult, status, payout, hit_bomb_index, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, '[]', 1.0, 'playing', 0, -1, ?)
+        """,
+        (int(uid), g_size, b_cnt, bet, json.dumps(bombs), now),
+    )
+
+    return True, "Игра началась!", get_popit_state_in_db(conn, uid)
+
+
+def popit_step_in_db(conn: sqlite3.Connection, uid: int, cell_index: int) -> tuple[bool, str, dict | None]:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT user_id, grid_size, bombs_count, bet_stars, bombs_json, opened_json,
+               current_mult, status, payout, hit_bomb_index, created_at
+        FROM popit_games
+        WHERE user_id = ?
+        """,
+        (int(uid),),
+    )
+    row = cur.fetchone()
+    if not row:
+        return False, "Активная партия не найдена", None
+
+    g_size = int(row[1])
+    b_cnt = int(row[2])
+    bet = int(row[3])
+    bombs = [int(x) for x in json.loads(row[4] or "[]")]
+    opened = [int(x) for x in json.loads(row[5] or "[]")]
+    status = str(row[7] or "playing")
+    total_cells = g_size * g_size
+
+    if status != "playing":
+        return False, "Партия уже завершена", _format_popit_public_state(row)
+
+    idx = int(cell_index)
+    if idx < 0 or idx >= total_cells:
+        return False, "Некорректная пупырка", _format_popit_public_state(row)
+
+    if idx in opened:
+        return True, "Уже нажато", _format_popit_public_state(row)
+
+    if idx in bombs:
+        cur.execute(
+            """
+            UPDATE popit_games
+            SET status = 'lost', current_mult = 0.0, payout = 0, hit_bomb_index = ?
+            WHERE user_id = ?
+            """,
+            (idx, int(uid)),
+        )
+        return True, "Бум! Попалась ловушка", get_popit_state_in_db(conn, uid)
+
+    opened.append(idx)
+    new_mult = compute_popit_multiplier(total_cells, b_cnt, len(opened))
+    safe_total = total_cells - b_cnt
+
+    if len(opened) >= safe_total:
+        payout = max(1, int(round(bet * new_mult)))
+        cur.execute("UPDATE users SET stars_balance = stars_balance + ? WHERE user_id = ?", (payout, int(uid)))
+        cur.execute(
+            """
+            UPDATE popit_games
+            SET opened_json = ?, current_mult = ?, status = 'won', payout = ?
+            WHERE user_id = ?
+            """,
+            (json.dumps(opened), new_mult, payout, int(uid)),
+        )
+        return True, f"Все пупырки лопнуты! Выигрыш +{payout} ★", get_popit_state_in_db(conn, uid)
+
+    cur.execute(
+        """
+        UPDATE popit_games
+        SET opened_json = ?, current_mult = ?
+        WHERE user_id = ?
+        """,
+        (json.dumps(opened), new_mult, int(uid)),
+    )
+    return True, "Хлоп!", get_popit_state_in_db(conn, uid)
+
+
+def popit_cashout_in_db(conn: sqlite3.Connection, uid: int) -> tuple[bool, str, dict | None]:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT user_id, grid_size, bombs_count, bet_stars, bombs_json, opened_json,
+               current_mult, status, payout, hit_bomb_index, created_at
+        FROM popit_games
+        WHERE user_id = ?
+        """,
+        (int(uid),),
+    )
+    row = cur.fetchone()
+    if not row:
+        return False, "Партия не найдена", None
+
+    bet = int(row[3])
+    opened = [int(x) for x in json.loads(row[5] or "[]")]
+    cur_mult = float(row[6] or 1.0)
+    status = str(row[7] or "playing")
+
+    if status != "playing":
+        return False, "Партия уже завершена", _format_popit_public_state(row)
+    if len(opened) <= 0:
+        return False, "Лопни хотя бы 1 пупырку перед тем как забрать", _format_popit_public_state(row)
+
+    payout = max(1, int(round(bet * cur_mult)))
+    cur.execute("UPDATE users SET stars_balance = stars_balance + ? WHERE user_id = ?", (payout, int(uid)))
+    cur.execute(
+        """
+        UPDATE popit_games
+        SET status = 'won', payout = ?
+        WHERE user_id = ?
+        """,
+        (payout, int(uid)),
+    )
+    return True, f"Забрано +{payout} ★ ({cur_mult:.2f}x)!", get_popit_state_in_db(conn, uid)
