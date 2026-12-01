@@ -1045,14 +1045,29 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
         uid = int(tg_user["id"])
         bet_stars = int(body.get("bet_stars", 0) or 0)
-        target_id = str(body.get("target_id", "")).strip()
-        target = GIFTS_CATALOG.get(target_id)
-        if not target or bet_stars < 1:
-            return web.json_response({"ok": False, "message": "Укажи ставку и цель апгрейда"})
+        target_mode = str(body.get("target_mode", "gift")).strip()
 
-        target_stars = int(target["stars"])
-        if bet_stars >= target_stars:
-            return web.json_response({"ok": False, "message": "Цель должна быть дороже ставки"})
+        if bet_stars < 1 or bet_stars > 100000:
+            return web.json_response({"ok": False, "message": "Укажи корректную ставку от 1 ★"})
+
+        if target_mode == "stars":
+            target_stars = int(body.get("target_stars", 0) or 0)
+            if target_stars < 2 or target_stars > 100000:
+                return web.json_response({"ok": False, "message": "Укажи цель от 2 до 100 000 ★"})
+            target_meta = {
+                "id": "stars",
+                "name": f"{target_stars} ★",
+                "stars": target_stars,
+                "payout": target_stars,
+                "icon": "star",
+            }
+        else:
+            target_id = str(body.get("target_id", "")).strip()
+            target = GIFTS_CATALOG.get(target_id)
+            if not target:
+                return web.json_response({"ok": False, "message": "Выбери цель апгрейда"})
+            target_stars = int(target["stars"])
+            target_meta = target
 
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
@@ -1063,7 +1078,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.close()
             return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"})
 
-        chance = min(65.0, max(1.0, round((bet_stars / max(1, target_stars)) * 72.0, 2)))
+        # 100% RTP с ограничением шанса строго в диапазоне [0.10%, 80.00%]
+        raw_chance = (bet_stars / max(1, target_stars)) * 100.0
+        chance = min(80.0, max(0.1, round(raw_chance, 2)))
         roll = round(random.uniform(0.0, 100.0), 2)
         won = roll <= chance
 
@@ -1080,7 +1097,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "won": won,
             "chance": chance,
             "roll": roll,
-            "target": target,
+            "target": target_meta,
             "stars_balance": balances["stars_balance"],
             "wager_left": balances["wager_left"],
             "withdrawable_stars": balances["withdrawable_stars"],
