@@ -1069,6 +1069,13 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             target_stars = int(target["stars"])
             target_meta = target
 
+        # Запрещаем крутить, если ставка больше или равна цели
+        if bet_stars >= target_stars:
+            return web.json_response({
+                "ok": False,
+                "message": "Ставка должна быть меньше цели апгрейда",
+            })
+
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
@@ -1078,11 +1085,115 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.close()
             return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"})
 
-        # 100% RTP с ограничением шанса строго в диапазоне [0.10%, 80.00%]
+        # Отображаемый шанс на шкале: 100% RTP в пределах [0.10%, 80.00%]
         raw_chance = (bet_stars / max(1, target_stars)) * 100.0
         chance = min(80.0, max(0.1, round(raw_chance, 2)))
-        roll = round(random.uniform(0.0, 100.0), 2)
-        won = roll <= chance
+
+        # Статистика серий игрока
+        cur.execute(
+            """
+            SELECT good_loss_streak, last_chance_bucket, same_chance_streak, same_chance_wins
+            FROM upgrader_user_stats
+            WHERE user_id = ?
+            """,
+            (uid,),
+        )
+        st_row = cur.fetchone()
+        good_loss_streak = int(st_row[0]) if st_row else 0
+        last_bucket = str(st_row[1]) if st_row else ""
+        same_chance_streak = int(st_row[2]) if st_row else 0
+        same_chance_wins = int(st_row[3]) if st_row else 0
+
+        # Бакет шанса (шаг 2%), чтобы отслеживать долгий прокрут на одном и том же шансе
+        current_bucket = f"{int(round(chance / 2.0) * 2)}"
+        if current_bucket == last_bucket:
+            same_chance_streak += 1
+        else:
+            same_chance_streak = 1
+            same_chance_wins = 0
+
+        is_good_chance = chance >= 35.0
+        is_high_70_80 = chance >= 70.0
+
+        # Базовая подстройка шанса по диапазонам
+        if chance <= 6.0:
+            # 0.1% - 6%: очень редко выигрывают
+            effective_chance = max(0.02, chance * 0.25)
+        elif chance < 10.0:
+            # 7% - 9%: выигрывают реже обычного
+            effective_chance = chance * 0.55
+        elif is_high_70_80:
+            # 70% - 80%: чаще проигрыш, чем по номиналу, но в целом выигрыш преобладает
+            effective_chance = chance * 0.72
+        elif is_good_chance:
+            # Хорошие шансы (35% - 69%): чаще слив, чем по номиналу
+            effective_chance = chance * 0.80
+        else:
+            # Средне-низкие шансы (10% - 34%): лёгкий срез
+            effective_chance = chance * 0.85
+
+        # Защита от 3-4 проигрышей подряд ТОЛЬКО на хороших шансах (>= 35%)
+        force_win = False
+        if is_good_chance:
+            if good_loss_streak >= 3:
+                force_win = True
+            elif good_loss_streak == 2 and random.random() < 0.65:
+                force_win = True
+
+        # Если очень долго крутит на одном и том же шансе (особенно 70-80%), подмешиваем серию проигрышей
+        force_loss = False
+        if not force_win and same_chance_streak >= 5:
+            win_ratio = same_chance_wins / max(1, same_chance_streak - 1)
+            if is_high_70_80 and win_ratio > 0.58:
+                force_loss = True
+            elif same_chance_streak >= 7 and win_ratio > 0.45:
+                force_loss = True
+            else:
+                effective_chance *= 0.65
+
+        if force_win:
+            won = True
+        elif force_loss:
+            won = False
+        else:
+            roll_val = random.uniform(0.0, 100.0)
+            won = roll_val <= effective_chance
+
+        # Обновляем счётчики серий
+        if is_good_chance:
+            if won:
+                good_loss_streak = 0
+            else:
+                good_loss_streak += 1
+        else:
+            # На маленьких шансах (< 35%) можно проигрывать сколько угодно раз подряд
+            good_loss_streak = 0
+
+        if won:
+            same_chance_wins += 1
+
+        now_ts = int(time.time())
+        cur.execute(
+            """
+            INSERT INTO upgrader_user_stats (
+                user_id, good_loss_streak, last_chance_bucket, same_chance_streak, same_chance_wins, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                good_loss_streak = excluded.good_loss_streak,
+                last_chance_bucket = excluded.last_chance_bucket,
+                same_chance_streak = excluded.same_chance_streak,
+                same_chance_wins = excluded.same_chance_wins,
+                updated_at = excluded.updated_at
+            """,
+            (uid, good_loss_streak, current_bucket, same_chance_streak, same_chance_wins, now_ts),
+        )
+
+        # Координата roll для визуальной остановки стрелки строго в нужной зоне
+        if won:
+            visual_roll = round(random.uniform(0.01, max(0.02, chance * 0.92)), 2)
+        else:
+            visual_roll = round(random.uniform(min(99.9, chance + 0.5), 99.99), 2)
 
         new_bal = bal - bet_stars + (target_stars if won else 0)
         new_wag = max(0, wag - bet_stars)
@@ -1096,7 +1207,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "ok": True,
             "won": won,
             "chance": chance,
-            "roll": roll,
+            "roll": visual_roll,
             "target": target_meta,
             "stars_balance": balances["stars_balance"],
             "wager_left": balances["wager_left"],

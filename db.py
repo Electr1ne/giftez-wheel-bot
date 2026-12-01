@@ -93,6 +93,17 @@ def init_db() -> None:
     """)
 
     cur.execute("""
+        CREATE TABLE IF NOT EXISTS upgrader_user_stats (
+            user_id INTEGER PRIMARY KEY,
+            good_loss_streak INTEGER NOT NULL DEFAULT 0,
+            last_chance_bucket TEXT NOT NULL DEFAULT '',
+            same_chance_streak INTEGER NOT NULL DEFAULT 0,
+            same_chance_wins INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS case_stock (
             case_id TEXT PRIMARY KEY,
             opens_count INTEGER DEFAULT 0,
