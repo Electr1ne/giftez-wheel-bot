@@ -395,12 +395,6 @@ def award_user_badge(
     badge_id: str = EASTER_2021_BADGE_ID,
     deadline_ts: int = EASTER_2021_DEADLINE_TS,
 ) -> tuple[str, list[str]]:
-    """
-    Возвращает (status, badges):
-    - 'granted' — значок выдан впервые;
-    - 'already' — значок уже есть у игрока;
-    - 'expired' — срок выдачи истёк (после 01.01.2027 00:00 МСК).
-    """
     now = int(time.time())
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -554,6 +548,16 @@ def _row_to_idea_dict(r: tuple) -> dict:
         "hidden_admin": int(r[12] or 0) if len(r) > 12 else 0,
         "hidden_user": int(r[13] or 0) if len(r) > 13 else 0,
     }
+
+
+def normalize_idea_eta(raw_eta: str | None) -> str:
+    val = str(raw_eta or "").strip().replace("-", "–")[:32]
+    if not val:
+        return "в след. обнове"
+    low = val.lower()
+    if low in ("next", "след", "в след", "в след. обнове", "следующее", "в следующем обновлении"):
+        return "в след. обнове"
+    return val
 
 
 def get_user_idea_cooldown(user_id: int, now_ts: int | None = None) -> dict:
@@ -717,7 +721,7 @@ def review_user_idea(
     idea_id: int,
     decision: str,
     stars_reward: int = 0,
-    eta_updates: str = "2–4",
+    eta_updates: str = "в след. обнове",
     reject_reason: str = "",
 ) -> tuple[bool, str, dict | None]:
     if decision not in ("accepted", "rejected"):
@@ -725,7 +729,7 @@ def review_user_idea(
 
     now = int(time.time())
     stars_val = max(0, min(10000, int(stars_reward or 0)))
-    eta_val = (eta_updates or "2–4").strip() if decision == "accepted" else ""
+    eta_val = normalize_idea_eta(eta_updates) if decision == "accepted" else ""
     reason_val = (reject_reason or "").strip()[:400] if decision == "rejected" else ""
 
     conn = sqlite3.connect(DB_PATH)

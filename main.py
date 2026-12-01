@@ -18,7 +18,12 @@ from aiogram.types import (
 )
 from aiohttp import web
 
-from api_routes import notify_user_idea_reviewed, notify_user_withdraw_done, register_api_routes
+from api_routes import (
+    format_idea_eta_human,
+    notify_user_idea_reviewed,
+    notify_user_withdraw_done,
+    register_api_routes,
+)
 from config import (
     ADMIN_IDS,
     BOT_TOKEN,
@@ -34,6 +39,7 @@ from db import (
     get_system_modes,
     init_db,
     mark_request_done,
+    normalize_idea_eta,
     review_user_idea,
     set_system_mode,
     set_ui_version,
@@ -255,7 +261,7 @@ async def on_idea_action_cb(callback: CallbackQuery, state: FSMContext) -> None:
         return
 
     if action == "acc0":
-        ok, msg, updated = review_user_idea(idea_id, "accepted", stars_reward=0, eta_updates="2–4")
+        ok, msg, updated = review_user_idea(idea_id, "accepted", stars_reward=0, eta_updates="в след. обнове")
         if not ok or not updated:
             await callback.answer(msg, show_alert=True)
             return
@@ -264,7 +270,7 @@ async def on_idea_action_cb(callback: CallbackQuery, state: FSMContext) -> None:
             f"✅ <b>Идея #{idea_id} принята (без начисления ★)</b>\n"
             f"• Автор: @{html.escape(updated['username'])} (ID: <code>{updated['user_id']}</code>)\n"
             f"• Тема: <b>{html.escape(updated['theme'])}</b>\n"
-            f"• Ориентир: ближайшие <b>{html.escape(updated['eta_updates'])}</b> обновлений.",
+            f"• Ориентир: {format_idea_eta_human(updated['eta_updates'])}.",
             parse_mode="HTML",
         )
         await callback.answer("Идея принята")
@@ -274,7 +280,7 @@ async def on_idea_action_cb(callback: CallbackQuery, state: FSMContext) -> None:
         await state.set_state(IdeaModerationStates.waiting_stars_amount)
         await state.update_data(idea_id=idea_id)
         await callback.message.answer(
-            f"⭐ Введи награду для идеи <b>#{idea_id}</b> (например: <code>15</code> или <code>25 5-7</code>, где второе число — срок обновлений 2-4 или 5-7).\n"
+            f"⭐ Введи награду для идеи <b>#{idea_id}</b> (например: <code>20</code> — выйдет в след. обнове, или <code>20 1-2</code> / <code>25 4</code> — любые цифры обновлений).\n"
             f"Для отмены отправь /cancel",
             parse_mode="HTML",
         )
@@ -313,13 +319,13 @@ async def on_idea_stars_input(message: Message, state: FSMContext) -> None:
         return
     data = await state.get_data()
     idea_id = int(data.get("idea_id", 0))
-    raw = (message.text or "").strip().split()
+    raw = (message.text or "").strip().split(maxsplit=1)
     if not raw or not raw[0].isdigit():
-        await message.answer("Укажи число звёзд (например: 15) или /cancel")
+        await message.answer("Укажи число звёзд (например: 20 или 20 1-2) или /cancel")
         return
 
     stars_val = int(raw[0])
-    eta_val = "5–7" if (len(raw) > 1 and "5" in raw[1]) else "2–4"
+    eta_val = normalize_idea_eta(raw[1]) if len(raw) > 1 else "в след. обнове"
 
     ok, msg, updated = review_user_idea(idea_id, "accepted", stars_reward=stars_val, eta_updates=eta_val)
     await state.clear()
@@ -329,7 +335,7 @@ async def on_idea_stars_input(message: Message, state: FSMContext) -> None:
 
     await notify_user_idea_reviewed(bot, updated)
     await message.answer(
-        f"✅ Идея #{idea_id} принята! Начислено <b>+{stars_val} ★</b> (ориентир: <b>{eta_val}</b> обновлений).",
+        f"✅ Идея #{idea_id} принята! Начислено <b>+{stars_val} ★</b> (ориентир: {format_idea_eta_human(eta_val)}).",
         parse_mode="HTML",
     )
 
@@ -425,7 +431,7 @@ async def on_admin_done_claim(callback: CallbackQuery) -> None:
         f"✅ Выполнено #{req_id}\n"
         f"Списано: {cost_s} ★ → Выдано: {pay_s} ★\n"
         f"Пакеты: {bdown}\n"
-        f"Получатель: @{uname} (ID: {uid})"
+        f"Пользователь: @{uname} (ID: {uid})"
     )
     await callback.answer("Статус обновлён: Выполнено")
 

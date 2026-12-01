@@ -48,6 +48,7 @@ from db import (
     is_event_unlocked_for_user,
     is_preview_unlocked_for_user,
     mark_request_done,
+    normalize_idea_eta,
     resolve_user_ui_version,
     review_user_idea,
     revoke_user_badge,
@@ -167,6 +168,13 @@ def build_admin_idea_kb(idea_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def format_idea_eta_human(raw_eta: str) -> str:
+    val = normalize_idea_eta(raw_eta)
+    if val in ("в след. обнове", "1"):
+        return "<b>в следующем обновлении</b>"
+    return f"через <b>{html.escape(val)}</b> обнов."
+
+
 async def notify_user_idea_reviewed(bot: Bot, idea: dict) -> None:
     uid = int(idea["user_id"])
     idea_id = int(idea["id"])
@@ -174,7 +182,7 @@ async def notify_user_idea_reviewed(bot: Bot, idea: dict) -> None:
     status = str(idea.get("status", ""))
 
     if status == "accepted":
-        eta = html.escape(str(idea.get("eta_updates") or "2–4"))
+        eta_phrase = format_idea_eta_human(str(idea.get("eta_updates") or "в след. обнове"))
         reward = int(idea.get("stars_reward") or 0)
         reward_line = (
             f"\n⭐ Начислена награда за идею: <b>+{reward} ★</b> (зачислено на баланс)."
@@ -184,7 +192,7 @@ async def notify_user_idea_reviewed(bot: Bot, idea: dict) -> None:
         text = (
             f"💡 <b>Ваша идея #{idea_id} принята!</b>\n"
             f"• Тема: <b>{theme_safe}</b>\n"
-            f"• Ориентир реализации: ближайшие <b>{eta}</b> обновлений."
+            f"• Ориентир реализации: {eta_phrase}."
             f"{reward_line}\n\n"
             f"Спасибо за вклад в развитие GiftezUp!"
         )
@@ -1757,7 +1765,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         idea_id = int(body.get("idea_id", 0) or 0)
         decision = str(body.get("decision", "")).strip()
         stars_reward = int(body.get("stars_reward", 0) or 0)
-        eta_updates = str(body.get("eta_updates", "2–4")).strip() or "2–4"
+        eta_updates = normalize_idea_eta(body.get("eta_updates", "в след. обнове"))
         reject_reason = str(body.get("reject_reason", "")).strip()
 
         ok, msg, updated_idea = review_user_idea(
