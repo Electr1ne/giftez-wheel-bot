@@ -3,6 +3,7 @@ import hmac
 import json
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl
 
 from config import (
@@ -20,6 +21,67 @@ IDEA_COOLDOWN_REJECTED_SEC = 24 * 60 * 60
 EASTER_2021_DEADLINE_TS = 1798750800
 EASTER_2021_BADGE_ID = "retro_2021"
 EASTER_2021_BADGE_ICON = "./badge.png"
+
+MSK_TZ = timezone(timedelta(hours=3))
+
+# Сетка 25 дней адвент-календаря (7–31 декабря)
+# ~50/50 по доступности к выводу; 31 декабря крупные награды только на ставки, небольшие — к выводу
+ADVENT_SCHEDULE: list[dict] = [
+    {"day": 1,  "date_str": "7 дек",  "iso_date": "2026-12-07", "title": "Первый снег",        "stars": 5,  "stars_withdrawable": True,  "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "5 ★ к выводу"},
+    {"day": 2,  "date_str": "8 дек",  "iso_date": "2026-12-08", "title": "Морозный билет",      "stars": 0,  "stars_withdrawable": False, "scratches": 1, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "1 скретч (на ставки)"},
+    {"day": 3,  "date_str": "9 дек",  "iso_date": "2026-12-09", "title": "Искры гирлянды",     "stars": 5,  "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "5 ★ на ставки"},
+    {"day": 4,  "date_str": "10 дек", "iso_date": "2026-12-10", "title": "Лавинный старт",     "stars": 0,  "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": {"nominal": 75,  "payout_pct": 5,  "max_payout": 10, "withdrawable": True},  "min_deposit": 0,  "hot": False, "note": "Фрибет 75 ★ (5%, кап 10 ★ → вывод)"},
+    {"day": 5,  "date_str": "11 дек", "iso_date": "2026-12-11", "title": "Пятничный старт",    "stars": 5,  "stars_withdrawable": True,  "scratches": 1, "scratches_withdrawable": False, "freebet": None, "min_deposit": 5,  "hot": True,  "note": "Деп от 5 ★ · 5 ★ вывод + скретч ставки"},
+    {"day": 6,  "date_str": "12 дек", "iso_date": "2026-12-12", "title": "Субботний мороз",    "stars": 7,  "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "7 ★ на ставки"},
+    {"day": 7,  "date_str": "13 дек", "iso_date": "2026-12-13", "title": "Первая неделя",      "stars": 0,  "stars_withdrawable": False, "scratches": 1, "scratches_withdrawable": True,  "freebet": None, "min_deposit": 0,  "hot": False, "note": "1 скретч (выигрыш к выводу)"},
+    {"day": 8,  "date_str": "14 дек", "iso_date": "2026-12-14", "title": "Снежный ком",        "stars": 8,  "stars_withdrawable": True,  "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "8 ★ к выводу"},
+    {"day": 9,  "date_str": "15 дек", "iso_date": "2026-12-15", "title": "Тонкий лёд",         "stars": 10, "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": {"nominal": 100, "payout_pct": 5,  "max_payout": 15, "withdrawable": True},  "min_deposit": 10, "hot": True,  "note": "Деп от 10 ★ · 10 ★ ставки + фрибет 100 ★"},
+    {"day": 10, "date_str": "16 дек", "iso_date": "2026-12-16", "title": "Десятка зимы",       "stars": 0,  "stars_withdrawable": False, "scratches": 2, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "2 скретча (на ставки)"},
+    {"day": 11, "date_str": "17 дек", "iso_date": "2026-12-17", "title": "Хрустальный звон",   "stars": 10, "stars_withdrawable": True,  "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "10 ★ к выводу"},
+    {"day": 12, "date_str": "18 дек", "iso_date": "2026-12-18", "title": "Середина пути",      "stars": 0,  "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": {"nominal": 125, "payout_pct": 6,  "max_payout": 18, "withdrawable": False}, "min_deposit": 0,  "hot": False, "note": "Фрибет 125 ★ (6%, кап 18 ★ → ставки)"},
+    {"day": 13, "date_str": "19 дек", "iso_date": "2026-12-19", "title": "Секрет вьюги",       "stars": 10, "stars_withdrawable": False, "scratches": 1, "scratches_withdrawable": False, "freebet": None, "min_deposit": 10, "hot": True,  "note": "Деп от 10 ★ · 10 ★ + скретч на ставки"},
+    {"day": 14, "date_str": "20 дек", "iso_date": "2026-12-20", "title": "Северное сияние",    "stars": 12, "stars_withdrawable": True,  "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "12 ★ к выводу"},
+    {"day": 15, "date_str": "21 дек", "iso_date": "2026-12-21", "title": "Зимний трофей",      "stars": 0,  "stars_withdrawable": False, "scratches": 2, "scratches_withdrawable": True,  "freebet": None, "min_deposit": 0,  "hot": False, "note": "2 скретча (выигрыш к выводу)"},
+    {"day": 16, "date_str": "22 дек", "iso_date": "2026-12-22", "title": "Предчувствие чуда",  "stars": 12, "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "12 ★ на ставки"},
+    {"day": 17, "date_str": "23 дек", "iso_date": "2026-12-23", "title": "Новогодний экспресс","stars": 15, "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": {"nominal": 150, "payout_pct": 7,  "max_payout": 20, "withdrawable": True},  "min_deposit": 15, "hot": True,  "note": "Деп от 15 ★ · 15 ★ ставки + фрибет 150 ★"},
+    {"day": 18, "date_str": "24 дек", "iso_date": "2026-12-24", "title": "Предпраздничный",    "stars": 0,  "stars_withdrawable": False, "scratches": 2, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "2 скретча (на ставки)"},
+    {"day": 19, "date_str": "25 дек", "iso_date": "2026-12-25", "title": "Неделя до курантов", "stars": 15, "stars_withdrawable": True,  "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "15 ★ к выводу"},
+    {"day": 20, "date_str": "26 дек", "iso_date": "2026-12-26", "title": "Мандариновый запас", "stars": 10, "stars_withdrawable": True,  "scratches": 0, "scratches_withdrawable": False, "freebet": {"nominal": 175, "payout_pct": 7,  "max_payout": 25, "withdrawable": False}, "min_deposit": 0,  "hot": False, "note": "10 ★ вывод + фрибет 175 ★ (на ставки)"},
+    {"day": 21, "date_str": "27 дек", "iso_date": "2026-12-27", "title": "Золотая снежинка",   "stars": 15, "stars_withdrawable": False, "scratches": 2, "scratches_withdrawable": False, "freebet": None, "min_deposit": 15, "hot": True,  "note": "Деп от 15 ★ · 15 ★ + 2 скретча на ставки"},
+    {"day": 22, "date_str": "28 дек", "iso_date": "2026-12-28", "title": "Ледяной сейф",       "stars": 10, "stars_withdrawable": True,  "scratches": 2, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "10 ★ вывод + 2 скретча на ставки"},
+    {"day": 23, "date_str": "29 дек", "iso_date": "2026-12-29", "title": "Почти финал",        "stars": 20, "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": None, "min_deposit": 0,  "hot": False, "note": "20 ★ на ставки"},
+    {"day": 24, "date_str": "30 дек", "iso_date": "2026-12-30", "title": "Канун Нового года",  "stars": 20, "stars_withdrawable": False, "scratches": 0, "scratches_withdrawable": False, "freebet": {"nominal": 220, "payout_pct": 8,  "max_payout": 30, "withdrawable": True},  "min_deposit": 15, "hot": True,  "note": "Деп от 15 ★ · 20 ★ ставки + фрибет 220 ★"},
+    {
+        "day": 25,
+        "date_str": "31 дек",
+        "iso_date": "2026-12-31",
+        "title": "Главная ёлка GiftezUp",
+        "stars": 50,
+        "stars_withdrawable": False,
+        "scratches": 3,
+        "scratches_withdrawable": True,
+        "freebet": {"nominal": 300, "payout_pct": 10, "max_payout": 50, "withdrawable": False},
+        "min_deposit": 0,
+        "hot": True,
+        "note": "50 ★ и фрибет 300 ★ на ставки · 3 скретча к выводу",
+    },
+]
+
+
+def get_msk_now(now_ts: int | None = None) -> datetime:
+    ts = int(now_ts) if now_ts is not None else int(time.time())
+    return datetime.fromtimestamp(ts, tz=MSK_TZ)
+
+
+def get_msk_date_str(now_ts: int | None = None) -> str:
+    return get_msk_now(now_ts).strftime("%Y-%m-%d")
+
+
+def get_msk_day_bounds_ts(iso_date: str) -> tuple[int, int]:
+    dt = datetime.strptime(iso_date, "%Y-%m-%d").replace(tzinfo=MSK_TZ)
+    start_ts = int(dt.timestamp())
+    end_ts = int((dt + timedelta(days=1)).timestamp()) - 1
+    return start_ts, end_ts
 
 
 def init_db() -> None:
@@ -183,7 +245,9 @@ def init_db() -> None:
             active INTEGER DEFAULT 1,
             reward_type TEXT DEFAULT 'stars',
             case_id TEXT DEFAULT '',
-            reward_cases INTEGER DEFAULT 0
+            reward_cases INTEGER DEFAULT 0,
+            bonus_pct INTEGER DEFAULT 0,
+            max_bonus_stars INTEGER DEFAULT 0
         )
     """)
     cur.execute("PRAGMA table_info(promocodes)")
@@ -192,6 +256,8 @@ def init_db() -> None:
         "ALTER TABLE promocodes ADD COLUMN reward_type TEXT DEFAULT 'stars'",
         "ALTER TABLE promocodes ADD COLUMN case_id TEXT DEFAULT ''",
         "ALTER TABLE promocodes ADD COLUMN reward_cases INTEGER DEFAULT 0",
+        "ALTER TABLE promocodes ADD COLUMN bonus_pct INTEGER DEFAULT 0",
+        "ALTER TABLE promocodes ADD COLUMN max_bonus_stars INTEGER DEFAULT 0",
     ]:
         col_name = col_sql.split("ADD COLUMN ")[1].split()[0]
         if col_name not in promo_cols:
@@ -204,6 +270,16 @@ def init_db() -> None:
             user_id INTEGER NOT NULL,
             activated_at INTEGER NOT NULL,
             UNIQUE(code, user_id)
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_pending_deposit_promo (
+            user_id INTEGER PRIMARY KEY,
+            code TEXT NOT NULL,
+            bonus_pct INTEGER NOT NULL,
+            max_bonus_stars INTEGER DEFAULT 0,
+            created_at INTEGER NOT NULL
         )
     """)
 
@@ -275,8 +351,119 @@ def init_db() -> None:
         if col_name not in scratch_cols:
             cur.execute(col_sql)
 
+    # 25-дневный Адвент-календарь:Claims и бессрочные индивидуальные фрибеты
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS advent_claims (
+            user_id INTEGER NOT NULL,
+            day_num INTEGER NOT NULL,
+            iso_date TEXT NOT NULL,
+            claimed_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, day_num)
+        )
+    """)
+
+    # История пополнений Stars (нужна для дней Адвента с условием депозита)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS topup_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            stars INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_topup_history_user_time ON topup_history (user_id, created_at)")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_freebets (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            nominal INTEGER NOT NULL,
+            payout_pct INTEGER NOT NULL DEFAULT 5,
+            max_payout INTEGER NOT NULL DEFAULT 10,
+            withdrawable INTEGER NOT NULL DEFAULT 0,
+            source_label TEXT DEFAULT 'Адвент-календарь',
+            used INTEGER NOT NULL DEFAULT 0,
+            used_round_id TEXT DEFAULT '',
+            created_at INTEGER NOT NULL,
+            used_at INTEGER DEFAULT 0
+        )
+    """)
+
     conn.commit()
     conn.close()
+
+
+def get_user_freebets(user_id: int, include_used: bool = False) -> list[dict]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    if include_used:
+        cur.execute(
+            """
+            SELECT id, nominal, payout_pct, max_payout, withdrawable, source_label, used, created_at, used_at
+            FROM user_freebets
+            WHERE user_id = ?
+            ORDER BY nominal ASC, created_at ASC
+            """,
+            (int(user_id),),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT id, nominal, payout_pct, max_payout, withdrawable, source_label, used, created_at, used_at
+            FROM user_freebets
+            WHERE user_id = ? AND used = 0
+            ORDER BY nominal ASC, created_at ASC
+            """,
+            (int(user_id),),
+        )
+    rows = cur.fetchall()
+    conn.close()
+    return [
+        {
+            "id": str(r[0]),
+            "nominal": int(r[1]),
+            "payout_pct": int(r[2]),
+            "max_payout": int(r[3]),
+            "withdrawable": bool(r[4]),
+            "source_label": str(r[5] or ""),
+            "used": bool(r[6]),
+            "created_at": int(r[7] or 0),
+            "used_at": int(r[8] or 0),
+        }
+        for r in rows
+    ]
+
+
+def grant_user_freebet(
+    conn: sqlite3.Connection,
+    freebet_id: str,
+    user_id: int,
+    nominal: int,
+    payout_pct: int,
+    max_payout: int,
+    withdrawable: bool,
+    source_label: str,
+    now_ts: int | None = None,
+) -> None:
+    ts = now_ts if now_ts is not None else int(time.time())
+    conn.execute(
+        """
+        INSERT INTO user_freebets (
+            id, user_id, nominal, payout_pct, max_payout, withdrawable, source_label, used, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            freebet_id,
+            int(user_id),
+            int(nominal),
+            int(payout_pct),
+            int(max_payout),
+            1 if withdrawable else 0,
+            str(source_label or "Бонус")[:80],
+            ts,
+        ),
+    )
 
 
 def get_system_modes() -> dict:

@@ -31,6 +31,7 @@ from config import (
     WITHDRAW_PACKS,
 )
 from db import (
+    ADVENT_SCHEDULE,
     EASTER_2021_BADGE_ID,
     EASTER_2021_DEADLINE_TS,
     award_user_badge,
@@ -40,10 +41,14 @@ from db import (
     ensure_user,
     get_admin_ideas,
     get_all_user_ids,
+    get_msk_date_str,
+    get_msk_day_bounds_ts,
     get_system_modes,
     get_user_badges,
+    get_user_freebets,
     get_user_idea_cooldown,
     get_user_ideas,
+    grant_user_freebet,
     is_case_visible_for_user,
     is_event_unlocked_for_user,
     is_preview_unlocked_for_user,
@@ -82,6 +87,25 @@ from game_logic import (
     sync_shared_avalanche_round,
 )
 
+REQUIRED_CHANNELS: list[str] = ["@gift_e_z", "@giftezup_tg"]
+
+
+def _channel_targets() -> list[str]:
+    targets: list[str] = []
+    for ch in REQUIRED_CHANNELS:
+        norm = f"@{ch.lstrip('@').strip()}"
+        if norm not in targets:
+            targets.append(norm)
+    if CHANNEL_USERNAME and str(CHANNEL_USERNAME).strip():
+        u_norm = f"@{str(CHANNEL_USERNAME).lstrip('@').strip()}"
+        if u_norm not in targets:
+            targets.append(u_norm)
+    if CHANNEL_CHAT_ID and str(CHANNEL_CHAT_ID).strip():
+        c_norm = str(CHANNEL_CHAT_ID).strip()
+        if c_norm not in targets:
+            targets.append(c_norm)
+    return targets
+
 
 async def is_channel_subscribed(bot: Bot, user_id: int, force_refresh: bool = False) -> bool:
     now = int(time.time())
@@ -94,33 +118,100 @@ async def is_channel_subscribed(bot: Bot, user_id: int, force_refresh: bool = Fa
         if row and (now - int(row[1] or 0)) < SUB_CACHE_TTL_SEC:
             return bool(row[0])
 
-    targets = []
-    if CHANNEL_CHAT_ID and str(CHANNEL_CHAT_ID).strip():
-        targets.append(str(CHANNEL_CHAT_ID).strip())
-    if CHANNEL_USERNAME and str(CHANNEL_USERNAME).strip():
-        uname = f"@{str(CHANNEL_USERNAME).lstrip('@').strip()}"
-        if uname not in targets:
-            targets.append(uname)
-
-    is_sub = False
-    for chat_ref in targets:
+    # Двойная проверка подписки сразу на оба обязательных канала (@gift_e_z и @giftezup_tg)
+    dual_channels = ["@gift_e_z", "@giftezup_tg"]
+    all_ok = True
+    for ch_ref in dual_channels:
+        ok_one = False
         try:
-            chat_id_arg: int | str = int(chat_ref) if chat_ref.lstrip("-").isdigit() else chat_ref
-            member = await bot.get_chat_member(chat_id=chat_id_arg, user_id=user_id)
+            member = await bot.get_chat_member(chat_id=ch_ref, user_id=user_id)
             if member.status in {"member", "administrator", "creator"}:
-                is_sub = True
-                break
+                ok_one = True
         except Exception as e:
-            print(f"[check_sub] Ошибка проверки {chat_ref} для user_id={user_id}: {e}")
+            print(f"[check_sub] Ошибка проверки {ch_ref} для user_id={user_id}: {e}")
+        if not ok_one:
+            all_ok = False
+            break
 
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
         "UPDATE users SET sub_cached = ?, sub_checked_at = ? WHERE user_id = ?",
-        (1 if is_sub else 0, now, user_id),
+        (1 if all_ok else 0, now, user_id),
     )
     conn.commit()
     conn.close()
-    return is_sub
+    return all_ok
+
+
+def _user_deposited_on_msk_day(conn: sqlite3.Connection, user_id: int, iso_date: str, min_stars: int) -> bool:
+    if min_stars <= 0:
+        return True
+    start_ts, end_ts = get_msk_day_bounds_ts(iso_date)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT COALESCE(SUM(cost_stars), 0)
+        FROM withdraw_requests
+        WHERE user_id = ? AND status != 'rejected' AND created_at BETWEEN ? AND ?
+        """,
+        (int(user_id), start_ts, end_ts),
+    )
+    # Если есть отдельная таблица депозитов — учитываем и её
+    try:
+        cur.execute(
+            "SELECT COALESCE(SUM(stars), 0) FROM topup_history WHERE user_id = ? AND created_at BETWEEN ? AND ?",
+            (int(user_id), start_ts, end_ts),
+        )
+        topup_sum = int(cur.fetchone()[0] or 0)
+    except Exception:
+        topup_sum = 0
+    return topup_sum >= int(min_stars)
+
+
+def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | None = None) -> dict:
+    ts = int(now_ts) if now_ts is not None else int(time.time())
+    today_iso = get_msk_date_str(ts)
+
+    cur = conn.cursor()
+    cur.execute("SELECT day_num, claimed_at FROM advent_claims WHERE user_id = ?", (int(user_id),))
+    claimed_map = {int(r[0]): int(r[1] or 0) for r in cur.fetchall()}
+
+    days_out: list[dict] = []
+    for item in ADVENT_SCHEDULE:
+        d_num = int(item["day"])
+        d_iso = str(item["iso_date"])
+        min_dep = int(item.get("min_deposit", 0) or 0)
+        is_claimed = d_num in claimed_map
+        is_today = d_iso == today_iso
+        is_past = d_iso < today_iso
+        is_future = d_iso > today_iso
+
+        if is_claimed:
+            state_code = "claimed"
+        elif is_today:
+            state_code = "available"
+        elif is_past:
+            state_code = "missed"
+        else:
+            state_code = "locked"
+
+        days_out.append({
+            **item,
+            "state": state_code,
+            "is_today": is_today,
+            "is_past": is_past,
+            "is_future": is_future,
+            "claimed": is_claimed,
+            "claimed_at": claimed_map.get(d_num, 0),
+            "deposit_met": _user_deposited_on_msk_day(conn, user_id, d_iso, min_dep),
+        })
+
+    return {
+        "today_msk": today_iso,
+        "required_channels": REQUIRED_CHANNELS,
+        "days": days_out,
+        "freebets": get_user_freebets(user_id, include_used=False),
+    }
 
 
 async def notify_user_withdraw_done(
@@ -277,12 +368,29 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             for r in cur.fetchall()
         ]
 
+        cur.execute(
+            "SELECT code, bonus_pct, max_bonus_stars FROM user_pending_deposit_promo WHERE user_id = ?",
+            (uid,),
+        )
+        promo_row = cur.fetchone()
+        pending_promo = (
+            {
+                "code": str(promo_row[0]),
+                "bonus_pct": int(promo_row[1]),
+                "max_bonus_stars": int(promo_row[2] or 0),
+            }
+            if promo_row
+            else None
+        )
+
         cases_public = build_cases_public_list(conn, uid)
+        freebets = get_user_freebets(uid, include_used=False)
         conn.close()
 
         return web.json_response({
             "ok": True,
             "is_subscribed": sub_ok,
+            "required_channels": REQUIRED_CHANNELS,
             "is_admin": uid in ADMIN_IDS,
             "system_modes": modes,
             "ui_version": ui_version,
@@ -298,12 +406,181 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "stars_balance": balances["stars_balance"],
             "wager_left": balances["wager_left"],
             "withdrawable_stars": balances["withdrawable_stars"],
+            "freebets": freebets,
+            "pending_deposit_promo": pending_promo,
             "total_spins": total_spins,
             "next_spin_at": (last_free + COOLDOWN_SEC) if last_free > 0 else 0,
             "my_requests": my_reqs,
             "cases": cases_public,
             "upgrade_targets": list(GIFTS_CATALOG.values()),
             "withdraw_packs": WITHDRAW_PACKS,
+        })
+
+    # ======================== АДВЕНТ-КАЛЕНДАРЬ (7–31 ДЕКАБРЯ) ========================
+    async def api_bonus_advent_state(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+
+        conn = sqlite3.connect(DB_PATH)
+        payload = build_advent_payload(conn, uid)
+        cur = conn.cursor()
+        cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+        r_u = cur.fetchone() or (0, 0)
+        conn.close()
+
+        balances = compute_user_balances(int(r_u[0]), int(r_u[1]))
+        return web.json_response({
+            "ok": True,
+            **payload,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+        })
+
+    async def api_bonus_advent_claim(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+
+        uid = int(tg_user["id"])
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+
+        if not await is_channel_subscribed(bot, uid, force_refresh=True):
+            return web.json_response({
+                "ok": False,
+                "error": "not_subscribed",
+                "required_channels": REQUIRED_CHANNELS,
+                "message": "Подпишись на оба канала @gift_e_z и @giftezup_tg, чтобы забрать подарок",
+            })
+
+        req_day = int(body.get("day", 0) or 0)
+        now = int(time.time())
+        today_iso = get_msk_date_str(now)
+
+        day_cfg = next((d for d in ADVENT_SCHEDULE if int(d["day"]) == req_day), None)
+        if not day_cfg:
+            return web.json_response({"ok": False, "message": "День календаря не найден"})
+
+        # Строгое правило «день в день» по МСК: пропущенные дни не открываются задним числом
+        if str(day_cfg["iso_date"]) != today_iso:
+            return web.json_response({
+                "ok": False,
+                "message": "Забрать награду можно только в свой день по МСК. Пропущенные дни не открываются задним числом.",
+            })
+
+        conn = sqlite3.connect(DB_PATH)
+        conn.isolation_level = None
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+
+        try:
+            cur.execute("SELECT 1 FROM advent_claims WHERE user_id = ? AND day_num = ?", (uid, req_day))
+            if cur.fetchone():
+                if conn.in_transaction:
+                    cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({"ok": False, "message": "Награда за этот день уже получена"})
+
+            min_dep = int(day_cfg.get("min_deposit", 0) or 0)
+            if min_dep > 0 and not _user_deposited_on_msk_day(conn, uid, today_iso, min_dep):
+                if conn.in_transaction:
+                    cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({
+                    "ok": False,
+                    "message": f"Для этого дня нужен депозит от {min_dep} ★ сегодня. Остальные дни календаря доступны независимо!",
+                })
+
+            cur.execute(
+                "INSERT INTO advent_claims (user_id, day_num, iso_date, claimed_at) VALUES (?, ?, ?, ?)",
+                (uid, req_day, today_iso, now),
+            )
+
+            stars_amt = int(day_cfg.get("stars", 0) or 0)
+            stars_wd = bool(day_cfg.get("stars_withdrawable", False))
+            scratches_amt = int(day_cfg.get("scratches", 0) or 0)
+            fb_cfg = day_cfg.get("freebet")
+
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_u = cur.fetchone() or (0, 0)
+            bal, wag = int(r_u[0]), int(r_u[1])
+
+            if stars_amt > 0:
+                bal += stars_amt
+                # Если награда «только на ставки», добавляем в wager_left; если «к выводу» — не добавляем в wager_left
+                if not stars_wd:
+                    wag += stars_amt
+                cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (bal, wag, uid))
+
+            if scratches_amt > 0:
+                cur.execute(
+                    "SELECT COALESCE(bonus_tickets, 0) FROM scratch_tickets WHERE user_id = ?",
+                    (uid,),
+                )
+                st_row = cur.fetchone()
+                if not st_row:
+                    cells = generate_scratch_cells()
+                    cur.execute(
+                        """
+                        INSERT INTO scratch_tickets (
+                            user_id, cells_json, revealed_json, extra_bought, status,
+                            prize_stars, is_consolation, created_at, finished_at, bonus_tickets, bonus_extra_attempts
+                        )
+                        VALUES (?, ?, '[]', 0, 'playing', 0, 0, ?, 0, ?, 0)
+                        """,
+                        (uid, json.dumps(cells), now, scratches_amt),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE scratch_tickets SET bonus_tickets = COALESCE(bonus_tickets, 0) + ? WHERE user_id = ?",
+                        (scratches_amt, uid),
+                    )
+
+            granted_fb = None
+            if isinstance(fb_cfg, dict):
+                fb_id = f"fb_{uuid.uuid4().hex[:10]}"
+                nominal = int(fb_cfg["nominal"])
+                pct = int(fb_cfg["payout_pct"])
+                cap = int(fb_cfg["max_payout"])
+                fb_wd = bool(fb_cfg.get("withdrawable", False))
+                label = f"День {req_day} · {day_cfg['title']}"
+                grant_user_freebet(conn, fb_id, uid, nominal, pct, cap, fb_wd, label, now)
+                granted_fb = {
+                    "id": fb_id,
+                    "nominal": nominal,
+                    "payout_pct": pct,
+                    "max_payout": cap,
+                    "withdrawable": fb_wd,
+                    "source_label": label,
+                }
+
+            payload = build_advent_payload(conn, uid, now)
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_after = cur.fetchone() or (0, 0)
+            if conn.in_transaction:
+                cur.execute("COMMIT")
+        except Exception as e:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
+            conn.close()
+            return web.json_response({"ok": False, "message": f"Ошибка получения подарка: {e}"})
+
+        conn.close()
+        balances = compute_user_balances(int(r_after[0]), int(r_after[1]))
+        return web.json_response({
+            "ok": True,
+            "day": req_day,
+            "granted_freebet": granted_fb,
+            **payload,
+            "stars_balance": balances["stars_balance"],
+            "wager_left": balances["wager_left"],
+            "withdrawable_stars": balances["withdrawable_stars"],
+            "message": f"Подарок за {day_cfg['date_str']} («{day_cfg['title']}») получен!",
         })
 
     # ======================== ПАСХАЛКА 2021 (КАССЕТА) ========================
@@ -608,7 +885,11 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
         sub_ok = await is_channel_subscribed(bot, uid, force_refresh=True)
-        return web.json_response({"ok": True, "is_subscribed": sub_ok})
+        return web.json_response({
+            "ok": True,
+            "is_subscribed": sub_ok,
+            "required_channels": REQUIRED_CHANNELS,
+        })
 
     async def api_create_topup_invoice(request: web.Request) -> web.Response:
         body = await request.json()
@@ -623,7 +904,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         payload = f"topup:{uid}:{stars}:{uuid.uuid4().hex[:8]}"
         link = await bot.create_invoice_link(
             title=f"Пополнение GiftezUp ({stars} ★)",
-            description=f"Зачисление {stars} ★ на баланс GiftezUp",
+            description=f"Зачисление {stars} ★ на бонусный баланс GiftezUp",
             payload=payload,
             currency="XTR",
             prices=[LabeledPrice(label=f"{stars} ★ на баланс", amount=stars)],
@@ -779,7 +1060,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({
                 "ok": False,
                 "error": "not_subscribed",
-                "message": "Подпишись на канал перед открытием ежедневного кейса",
+                "required_channels": REQUIRED_CHANNELS,
+                "message": "Подпишись на оба канала (@gift_e_z и @giftezup_tg) перед открытием ежедневного кейса",
             })
 
         now = int(time.time())
@@ -1069,7 +1351,6 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             target_stars = int(target["stars"])
             target_meta = target
 
-        # Запрещаем крутить, если ставка больше или равна цели
         if bet_stars >= target_stars:
             return web.json_response({
                 "ok": False,
@@ -1085,11 +1366,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.close()
             return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"})
 
-        # Отображаемый шанс на шкале: 100% RTP в пределах [0.10%, 80.00%]
+        # Сбалансированный честный шанс без «невидимой стены», но с защитой бюджета на крупных целях
         raw_chance = (bet_stars / max(1, target_stars)) * 100.0
-        chance = min(80.0, max(0.1, round(raw_chance, 2)))
+        chance = min(82.0, max(0.5, round(raw_chance, 2)))
 
-        # Статистика серий игрока
         cur.execute(
             """
             SELECT good_loss_streak, last_chance_bucket, same_chance_streak, same_chance_wins
@@ -1104,69 +1384,43 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         same_chance_streak = int(st_row[2]) if st_row else 0
         same_chance_wins = int(st_row[3]) if st_row else 0
 
-        # Бакет шанса (шаг 2%), чтобы отслеживать долгий прокрут на одном и том же шансе
-        current_bucket = f"{int(round(chance / 2.0) * 2)}"
+        current_bucket = f"{int(round(chance / 5.0) * 5)}"
         if current_bucket == last_bucket:
             same_chance_streak += 1
         else:
             same_chance_streak = 1
             same_chance_wins = 0
 
-        is_good_chance = chance >= 35.0
-        is_high_70_80 = chance >= 70.0
-
-        # Базовая подстройка шанса по диапазонам
-        if chance <= 6.0:
-            # 0.1% - 6%: очень редко выигрывают
-            effective_chance = max(0.02, chance * 0.25)
-        elif chance < 10.0:
-            # 7% - 9%: выигрывают реже обычного
-            effective_chance = chance * 0.55
-        elif is_high_70_80:
-            # 70% - 80%: чаще проигрыш, чем по номиналу, но в целом выигрыш преобладает
-            effective_chance = chance * 0.72
-        elif is_good_chance:
-            # Хорошие шансы (35% - 69%): чаще слив, чем по номиналу
-            effective_chance = chance * 0.80
-        else:
-            # Средне-низкие шансы (10% - 34%): лёгкий срез
+        is_good_chance = chance >= 30.0
+        if chance < 10.0:
             effective_chance = chance * 0.85
+        elif chance < 30.0:
+            effective_chance = chance * 0.90
+        elif chance < 65.0:
+            effective_chance = chance * 0.92
+        else:
+            effective_chance = min(80.0, chance * 0.90)
 
-        # Защита от 3-4 проигрышей подряд ТОЛЬКО на хороших шансах (>= 35%)
         force_win = False
-        if is_good_chance:
-            if good_loss_streak >= 3:
-                force_win = True
-            elif good_loss_streak == 2 and random.random() < 0.65:
-                force_win = True
+        if is_good_chance and good_loss_streak >= 3:
+            force_win = True
 
-        # Если очень долго крутит на одном и том же шансе (особенно 70-80%), подмешиваем серию проигрышей
         force_loss = False
-        if not force_win and same_chance_streak >= 5:
+        if not force_win and same_chance_streak >= 6:
             win_ratio = same_chance_wins / max(1, same_chance_streak - 1)
-            if is_high_70_80 and win_ratio > 0.58:
+            if chance >= 65.0 and win_ratio > 0.72:
                 force_loss = True
-            elif same_chance_streak >= 7 and win_ratio > 0.45:
-                force_loss = True
-            else:
-                effective_chance *= 0.65
 
         if force_win:
             won = True
         elif force_loss:
             won = False
         else:
-            roll_val = random.uniform(0.0, 100.0)
-            won = roll_val <= effective_chance
+            won = random.uniform(0.0, 100.0) <= effective_chance
 
-        # Обновляем счётчики серий
         if is_good_chance:
-            if won:
-                good_loss_streak = 0
-            else:
-                good_loss_streak += 1
+            good_loss_streak = 0 if won else (good_loss_streak + 1)
         else:
-            # На маленьких шансах (< 35%) можно проигрывать сколько угодно раз подряд
             good_loss_streak = 0
 
         if won:
@@ -1189,7 +1443,6 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             (uid, good_loss_streak, current_bucket, same_chance_streak, same_chance_wins, now_ts),
         )
 
-        # Координата roll для визуальной остановки стрелки строго в нужной зоне
         if won:
             visual_roll = round(random.uniform(0.01, max(0.02, chance * 0.92)), 2)
         else:
@@ -1219,10 +1472,12 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         tg_user = verify_init_data(body.get("initData", ""))
         if not tg_user:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
         conn = sqlite3.connect(DB_PATH)
         state = sync_shared_avalanche_round(conn, auto_commit=True)
+        freebets = get_user_freebets(uid, include_used=False)
         conn.close()
-        return web.json_response({"ok": True, **state})
+        return web.json_response({"ok": True, **state, "freebets": freebets})
 
     async def api_avalanche_start(request: web.Request) -> web.Response:
         body = await request.json()
@@ -1235,11 +1490,12 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Игра «Лавина» откроется 1 декабря в 00:00 МСК"})
 
         uname = (tg_user.get("username") or "").lstrip("@").strip() or (tg_user.get("first_name") or "Игрок")
+        freebet_id = str(body.get("freebet_id", "")).strip()
         bet = int(body.get("bet_stars", 0) or 0)
         auto_enabled = bool(body.get("auto_enabled", False))
         auto_mult = round(float(body.get("auto_mult", 1.5) or 1.5), 2) if auto_enabled else 0.0
 
-        if bet < 1 or bet > 2000:
+        if not freebet_id and (bet < 1 or bet > 2000):
             return web.json_response({"ok": False, "message": "Ставка от 1 до 2000 ★"})
         if auto_enabled and (auto_mult < 1.05 or auto_mult > 25.0):
             return web.json_response({"ok": False, "message": "Авто-выход от 1.05x до 25.00x"})
@@ -1269,17 +1525,44 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
             r_u = cur.fetchone() or (0, 0)
             bal, wag = int(r_u[0]), int(r_u[1])
-            if bal < bet:
-                if conn.in_transaction:
-                    cur.execute("ROLLBACK")
-                conn.close()
-                return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"})
-
             now_int = int(time.time())
-            new_bal = bal - bet
-            new_wag = max(0, wag - bet)
 
-            cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_bal, new_wag, uid))
+            used_fb_id = ""
+            if freebet_id:
+                cur.execute(
+                    """
+                    SELECT id, nominal, payout_pct, max_payout, withdrawable, used
+                    FROM user_freebets
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (freebet_id, uid),
+                )
+                fb_row = cur.fetchone()
+                if not fb_row or int(fb_row[5] or 0) == 1:
+                    if conn.in_transaction:
+                        cur.execute("ROLLBACK")
+                    conn.close()
+                    return web.json_response({"ok": False, "message": "Выбранный фрибет недоступен или уже использован"})
+
+                used_fb_id = str(fb_row[0])
+                bet = int(fb_row[1])
+                new_bal = bal
+                new_wag = wag
+                cur.execute(
+                    "UPDATE user_freebets SET used = 1, used_round_id = ?, used_at = ? WHERE id = ?",
+                    (round_id, now_int, used_fb_id),
+                )
+            else:
+                if bal < bet:
+                    if conn.in_transaction:
+                        cur.execute("ROLLBACK")
+                    conn.close()
+                    return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"})
+                new_bal = bal - bet
+                new_wag = max(0, wag - bet)
+                cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_bal, new_wag, uid))
+                add_event_points_from_stars(conn, uid, bet)
+
             cur.execute(
                 """
                 INSERT INTO avalanche_bets (round_id, user_id, username, bet_stars, auto_mult, status, cashout_mult, payout, created_at)
@@ -1290,7 +1573,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
             new_crash = roll_smart_avalanche_crash(conn, round_id)
             cur.execute("UPDATE avalanche_shared_rounds SET crash_mult = ? WHERE round_id = ?", (new_crash, round_id))
-            add_event_points_from_stars(conn, uid, bet)
+            freebets = get_user_freebets(uid, include_used=False)
             if conn.in_transaction:
                 cur.execute("COMMIT")
         except Exception as e:
@@ -1306,6 +1589,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "round_id": round_id,
             "crash_mult": new_crash,
             "auto_mult": auto_mult,
+            "used_freebet_id": used_fb_id,
+            "bet_stars": bet,
+            "freebets": freebets,
             "stars_balance": balances["stars_balance"],
             "wager_left": balances["wager_left"],
             "withdrawable_stars": balances["withdrawable_stars"],
@@ -1373,12 +1659,38 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                     return web.json_response({"ok": False, "message": "Лавина накрыла раньше!"})
                 claim_mult = min(effective_crash, server_mult_with_grace)
 
-            payout = max(1, int(round(bet_stars * claim_mult)))
+            # Если ставка была по фрибету — применяем его % от выигрыша и лимит (кап)
+            cur.execute(
+                """
+                SELECT id, payout_pct, max_payout, withdrawable
+                FROM user_freebets
+                WHERE user_id = ? AND used = 1 AND used_round_id = ?
+                ORDER BY used_at DESC LIMIT 1
+                """,
+                (uid, target_round_id),
+            )
+            fb_used = cur.fetchone()
+
+            wag_add = 0
+            if fb_used:
+                raw_win = max(0.0, bet_stars * claim_mult)
+                pct = int(fb_used[1] or 5)
+                cap = int(fb_used[2] or 10)
+                fb_wd = bool(fb_used[3])
+                payout = max(1, min(cap, int(round(raw_win * (pct / 100.0)))))
+                if not fb_wd:
+                    wag_add = payout
+            else:
+                payout = max(1, int(round(bet_stars * claim_mult)))
+
             cur.execute(
                 "UPDATE avalanche_bets SET status = 'won', cashout_mult = ?, payout = ? WHERE id = ?",
                 (claim_mult, payout, bet_id),
             )
-            cur.execute("UPDATE users SET stars_balance = stars_balance + ? WHERE user_id = ?", (payout, uid))
+            cur.execute(
+                "UPDATE users SET stars_balance = stars_balance + ?, wager_left = wager_left + ? WHERE user_id = ?",
+                (payout, wag_add, uid),
+            )
             cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
             r_u = cur.fetchone() or (0, 0)
             if conn.in_transaction:
@@ -1464,7 +1776,12 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         cur.execute(
-            "SELECT reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases FROM promocodes WHERE code = ?",
+            """
+            SELECT reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases,
+                   COALESCE(bonus_pct, 0), COALESCE(max_bonus_stars, 0)
+            FROM promocodes
+            WHERE code = ?
+            """,
             (code,),
         )
         promo = cur.fetchone()
@@ -1478,6 +1795,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         reward_type = str(promo[4] or "stars")
         case_id = str(promo[5] or "")
         reward_cases = int(promo[6] or 0)
+        bonus_pct = int(promo[7] or 0)
+        max_bonus_stars = int(promo[8] or 0)
 
         if uses_count >= max_uses:
             conn.close()
@@ -1491,7 +1810,17 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         cur.execute("INSERT INTO promo_activations (code, user_id, activated_at) VALUES (?, ?, ?)", (code, uid, now))
         cur.execute("UPDATE promocodes SET uses_count = uses_count + 1 WHERE code = ?", (code,))
 
-        if reward_type == "case" and case_id and reward_cases > 0:
+        if reward_type == "deposit_pct" and bonus_pct > 0:
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO user_pending_deposit_promo (user_id, code, bonus_pct, max_bonus_stars, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (uid, code, bonus_pct, max_bonus_stars, now),
+            )
+            cap_txt = f" (макс. +{max_bonus_stars} ★)" if max_bonus_stars > 0 else ""
+            msg = f"Промокод {code} активирован: +{bonus_pct}% к следующему пополнению{cap_txt} на бонусный баланс!"
+        elif reward_type == "case" and case_id and reward_cases > 0:
             cur.execute(
                 """
                 INSERT INTO user_free_cases (user_id, case_id, count) VALUES (?, ?, ?)
@@ -1506,7 +1835,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 "UPDATE users SET stars_balance = stars_balance + ?, wager_left = wager_left + ? WHERE user_id = ?",
                 (reward_stars, reward_stars, uid),
             )
-            msg = f"Промокод активирован: +{reward_stars} ★"
+            msg = f"Промокод активирован: +{reward_stars} ★ (на бонусный баланс)"
 
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
         r_u = cur.fetchone() or (0, 0)
@@ -1518,6 +1847,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "ok": True,
             "reward_type": reward_type,
             "reward_stars": reward_stars,
+            "bonus_pct": bonus_pct,
+            "max_bonus_stars": max_bonus_stars,
             "case_id": case_id,
             "reward_cases": reward_cases,
             "stars_balance": balances["stars_balance"],
@@ -1550,7 +1881,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.close()
             return web.json_response({
                 "ok": False,
-                "message": f"Сначала отыграй пополненные звёзды (осталось отыграть: {balances['wager_left']} ★)",
+                "message": f"Сначала отыграй бонусные/пополненные звёзды (осталось отыграть: {balances['wager_left']} ★)",
             })
         if amount > balances["withdrawable_stars"]:
             conn.close()
@@ -2250,10 +2581,29 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         reward_stars = int(body.get("reward_stars", 0) or 0)
         case_id = str(body.get("case_id", "")).strip()
         reward_cases = int(body.get("reward_cases", 0) or 0)
+        bonus_pct = int(body.get("bonus_pct", 0) or 0)
+        max_bonus_stars = int(body.get("max_bonus_stars", 0) or 0)
         max_uses = int(body.get("max_uses", 1) or 1)
 
         if not code or max_uses < 1:
             return web.json_response({"ok": False, "message": "Укажи код и количество активаций"})
+
+        if reward_type == "deposit_pct":
+            if bonus_pct < 1 or bonus_pct > 200:
+                return web.json_response({"ok": False, "message": "Укажи процент бонуса к депозиту от 1% до 200%"})
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO promocodes (
+                    code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases, bonus_pct, max_bonus_stars
+                )
+                VALUES (?, 0, ?, 0, 1, 'deposit_pct', '', 0, ?, ?)
+                """,
+                (code, max_uses, bonus_pct, max(0, max_bonus_stars)),
+            )
+            conn.commit()
+            conn.close()
+            return web.json_response({"ok": True, "message": f"Промокод {code} на +{bonus_pct}% к депозиту создан"})
 
         if reward_type == "case":
             cfg = ALL_CASES_CONFIG.get(case_id)
@@ -2262,8 +2612,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn = sqlite3.connect(DB_PATH)
             conn.execute(
                 """
-                INSERT OR REPLACE INTO promocodes (code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases)
-                VALUES (?, 0, ?, 0, 1, 'case', ?, ?)
+                INSERT OR REPLACE INTO promocodes (
+                    code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases, bonus_pct, max_bonus_stars
+                )
+                VALUES (?, 0, ?, 0, 1, 'case', ?, ?, 0, 0)
                 """,
                 (code, max_uses, case_id, reward_cases),
             )
@@ -2277,8 +2629,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         conn = sqlite3.connect(DB_PATH)
         conn.execute(
             """
-            INSERT OR REPLACE INTO promocodes (code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases)
-            VALUES (?, ?, ?, 0, 1, 'stars', '', 0)
+            INSERT OR REPLACE INTO promocodes (
+                code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases, bonus_pct, max_bonus_stars
+            )
+            VALUES (?, ?, ?, 0, 1, 'stars', '', 0, 0, 0)
             """,
             (code, reward_stars, max_uses),
         )
@@ -2312,6 +2666,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         return web.json_response({"ok": True, "sent": sent_count, "failed": failed_count, "total": len(user_ids)})
 
     app.router.add_post("/api/state", api_state)
+    app.router.add_post("/api/bonus/advent/state", api_bonus_advent_state)
+    app.router.add_post("/api/bonus/advent/claim", api_bonus_advent_claim)
     app.router.add_post("/api/easter/2021", api_easter_2021)
     app.router.add_post("/api/popit/state", api_popit_state)
     app.router.add_post("/api/popit/start", api_popit_start)

@@ -391,6 +391,10 @@ async def on_successful_payment(message: Message) -> None:
                 """,
                 (stars_added, stars_added, uid),
             )
+            conn.execute(
+                "INSERT INTO topup_history (user_id, stars, created_at) VALUES (?, ?, ?)",
+                (uid, stars_added, int(time.time())),
+            )
             conn.commit()
             conn.close()
             await message.answer(
