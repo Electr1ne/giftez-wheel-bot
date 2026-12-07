@@ -901,7 +901,16 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if stars < 1 or stars > 10000:
             return web.json_response({"ok": False, "message": "Укажи сумму от 1 до 10 000 ★"})
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
-        payload = f"topup:{uid}:{stars}:{uuid.uuid4().hex[:8]}"
+        conn = sqlite3.connect(DB_PATH)
+        promo_row = conn.execute(
+            "SELECT code, bonus_pct, max_bonus_stars FROM user_pending_deposit_promo WHERE user_id = ?",
+            (uid,),
+        ).fetchone()
+        conn.close()
+        promo_code = str(promo_row[0]) if promo_row else ""
+        promo_pct = int(promo_row[1] or 0) if promo_row else 0
+        promo_cap = int(promo_row[2] or 0) if promo_row else 0
+        payload = f"topup:{uid}:{stars}:{uuid.uuid4().hex[:8]}:{promo_code}:{promo_pct}:{promo_cap}"
         link = await bot.create_invoice_link(
             title=f"Пополнение GiftezUp ({stars} ★)",
             description=f"Зачисление {stars} ★ на бонусный баланс GiftezUp",
@@ -1125,6 +1134,31 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         reroll_allowed = bool(cfg.get("reroll_allowed", True))
         reroll_price = int(cfg.get("reroll_price", 0)) if reroll_allowed else 0
         is_limited = cfg.get("availability") == "limited"
+
+        # Бесплатное открытие доступно только подписчикам @giftezup_tg.
+        check_conn = sqlite3.connect(DB_PATH)
+        free_row = check_conn.execute(
+            "SELECT count FROM user_free_cases WHERE user_id = ? AND case_id = ?",
+            (uid, case_id),
+        ).fetchone()
+        check_conn.close()
+        if free_row and int(free_row[0] or 0) > 0:
+            try:
+                member = await bot.get_chat_member(chat_id="@giftezup_tg", user_id=uid)
+                if str(getattr(member, "status", "")) not in ("member", "administrator", "creator"):
+                    return web.json_response({
+                        "ok": False,
+                        "error": "not_subscribed",
+                        "message": "Чтобы открыть бесплатный кейс, подпишись на @giftezup_tg и попробуй снова.",
+                        "channel": "https://t.me/giftezup_tg",
+                    })
+            except Exception:
+                return web.json_response({
+                    "ok": False,
+                    "error": "subscription_check_failed",
+                    "message": "Не удалось проверить подписку на @giftezup_tg. Подпишись на канал и попробуй ещё раз.",
+                    "channel": "https://t.me/giftezup_tg",
+                })
 
         conn = sqlite3.connect(DB_PATH)
         conn.isolation_level = None
@@ -1793,6 +1827,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         max_uses = int(promo[1] or 1)
         uses_count = int(promo[2] or 0)
         reward_type = str(promo[4] or "stars")
+        if body.get("deposit_only") and reward_type != "deposit_pct":
+            conn.close()
+            return web.json_response({"ok": False, "message": "Этот промокод не даёт бонус к пополнению"})
         case_id = str(promo[5] or "")
         reward_cases = int(promo[6] or 0)
         bonus_pct = int(promo[7] or 0)

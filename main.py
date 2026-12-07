@@ -381,25 +381,43 @@ async def on_successful_payment(message: Message) -> None:
         try:
             uid = int(parts[1])
             stars_added = int(sp.total_amount)
+            promo_code = parts[4] if len(parts) > 4 else ""
+            promo_pct = int(parts[5] or 0) if len(parts) > 5 else 0
+            bonus_added = 0
             conn = sqlite3.connect(DB_PATH)
-            conn.execute(
+            cur = conn.cursor()
+            if promo_code and promo_pct > 0:
+                pending = cur.execute(
+                    "SELECT bonus_pct, max_bonus_stars FROM user_pending_deposit_promo WHERE user_id = ? AND code = ?",
+                    (uid, promo_code),
+                ).fetchone()
+                if pending:
+                    actual_pct = int(pending[0] or 0)
+                    actual_cap = int(pending[1] or 0)
+                    bonus_added = stars_added * actual_pct // 100
+                    if actual_cap > 0:
+                        bonus_added = min(bonus_added, actual_cap)
+                    cur.execute("DELETE FROM user_pending_deposit_promo WHERE user_id = ? AND code = ?", (uid, promo_code))
+            total_added = stars_added + bonus_added
+            cur.execute(
                 """
                 UPDATE users
                 SET stars_balance = stars_balance + ?,
                     wager_left = wager_left + ?
                 WHERE user_id = ?
                 """,
-                (stars_added, stars_added, uid),
+                (total_added, total_added, uid),
             )
-            conn.execute(
+            cur.execute(
                 "INSERT INTO topup_history (user_id, stars, created_at) VALUES (?, ?, ?)",
                 (uid, stars_added, int(time.time())),
             )
             conn.commit()
             conn.close()
+            bonus_text = f"\\n🎁 Бонус по промокоду {promo_code}: +{bonus_added} ★" if bonus_added > 0 else ""
             await message.answer(
-                f"⭐ Баланс GiftezUp пополнен на {stars_added} ★!\n"
-                f"Для вывода пополненных звёзд их нужно отыграть в играх или кейсах."
+                f"⭐ Баланс GiftezUp пополнен на {stars_added} ★!{bonus_text}\\n"
+                f"Для вывода все пополненные и бонусные звёзды нужно отыграть в играх или кейсах."
             )
         except Exception as e:
             print(f"[successful_payment:topup] Ошибка начисления: {e}")
