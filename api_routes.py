@@ -168,6 +168,10 @@ def _user_deposited_on_msk_day(conn: sqlite3.Connection, user_id: int, iso_date:
     return topup_sum >= int(min_stars)
 
 
+def _ensure_advent_admin_unlocks(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS advent_admin_unlocks (user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)")
+
+
 def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | None = None) -> dict:
     ts = int(now_ts) if now_ts is not None else int(time.time())
     today_iso = get_msk_date_str(ts)
@@ -175,6 +179,10 @@ def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | N
     cur = conn.cursor()
     cur.execute("SELECT day_num, claimed_at FROM advent_claims WHERE user_id = ?", (int(user_id),))
     claimed_map = {int(r[0]): int(r[1] or 0) for r in cur.fetchall()}
+    _ensure_advent_admin_unlocks(conn)
+    cur.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (int(user_id),))
+    unlock_row = cur.fetchone()
+    unlock_future = bool(unlock_row and int(unlock_row[0] or 0) == 1)
 
     days_out: list[dict] = []
     for item in ADVENT_SCHEDULE:
@@ -188,7 +196,7 @@ def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | N
 
         if is_claimed:
             state_code = "claimed"
-        elif is_today:
+        elif is_today or (unlock_future and is_future):
             state_code = "available"
         elif is_past:
             state_code = "missed"
@@ -204,10 +212,12 @@ def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | N
             "claimed": is_claimed,
             "claimed_at": claimed_map.get(d_num, 0),
             "deposit_met": _user_deposited_on_msk_day(conn, user_id, d_iso, min_dep),
+            "admin_unlocked": bool(unlock_future and is_future),
         })
 
     return {
         "today_msk": today_iso,
+        "admin_unlock_future_days": unlock_future,
         "required_channels": REQUIRED_CHANNELS,
         "days": days_out,
         "freebets": get_user_freebets(user_id, include_used=False),
@@ -466,14 +476,22 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not day_cfg:
             return web.json_response({"ok": False, "message": "День календаря не найден"})
 
-        # Строгое правило «день в день» по МСК: пропущенные дни не открываются задним числом
-        if str(day_cfg["iso_date"]) != today_iso:
+        # Будущие дни может открывать только сам администратор и только для своего аккаунта.
+        conn = sqlite3.connect(DB_PATH)
+        cur_check = conn.cursor()
+        _ensure_advent_admin_unlocks(conn)
+        is_admin = int(uid) in ADMIN_IDS
+        cur_check.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (uid,))
+        unlock_row = cur_check.fetchone()
+        unlock_future = bool(is_admin and unlock_row and int(unlock_row[0] or 0) == 1)
+        day_iso = str(day_cfg["iso_date"])
+        if day_iso != today_iso and not (unlock_future and day_iso > today_iso):
+            conn.close()
             return web.json_response({
                 "ok": False,
-                "message": "Забрать награду можно только в свой день по МСК. Пропущенные дни не открываются задним числом.",
+                "message": "Забрать награду можно только в свой день по МСК. Будущие дни пока закрыты.",
             })
 
-        conn = sqlite3.connect(DB_PATH)
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -487,7 +505,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 return web.json_response({"ok": False, "message": "Награда за этот день уже получена"})
 
             min_dep = int(day_cfg.get("min_deposit", 0) or 0)
-            if min_dep > 0 and not _user_deposited_on_msk_day(conn, uid, today_iso, min_dep):
+            if min_dep > 0 and day_iso == today_iso and not _user_deposited_on_msk_day(conn, uid, today_iso, min_dep):
                 if conn.in_transaction:
                     cur.execute("ROLLBACK")
                 conn.close()
@@ -2465,6 +2483,67 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": f"Игрок @{target_uname} не найден"})
         return web.json_response({"ok": True, "message": f"Ивент сброшен с нуля для @{target_uname}"})
 
+    async def api_admin_advent_control(request: web.Request) -> web.Response:
+        body = await request.json()
+        admin_id = check_admin(body)
+        if not admin_id:
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+
+        action = str(body.get("action", "")).strip()
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        _ensure_advent_admin_unlocks(conn)
+
+        if action == "status":
+            cur.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (admin_id,))
+            row = cur.fetchone()
+            enabled = bool(row and int(row[0] or 0) == 1)
+            conn.close()
+            return web.json_response({"ok": True, "enabled": enabled})
+
+        if action == "toggle_future":
+            enabled = bool(body.get("enabled"))
+            if enabled:
+                cur.execute("INSERT OR REPLACE INTO advent_admin_unlocks (user_id, enabled) VALUES (?, 1)", (admin_id,))
+            else:
+                cur.execute("DELETE FROM advent_admin_unlocks WHERE user_id = ?", (admin_id,))
+            conn.commit()
+            conn.close()
+            return web.json_response({
+                "ok": True,
+                "enabled": enabled,
+                "message": "Будущие дни открыты только в твоём админском аккаунте" if enabled else "Будущие дни закрыты в твоём админском аккаунте",
+            })
+
+        if action == "reset_self":
+            cur.execute("DELETE FROM advent_claims WHERE user_id = ?", (admin_id,))
+            deleted = cur.rowcount
+            cur.execute("DELETE FROM advent_admin_unlocks WHERE user_id = ?", (admin_id,))
+            conn.commit()
+            conn.close()
+            return web.json_response({"ok": True, "message": f"Твой календарь сброшен: очищено отметок ({deleted}). Награды на балансах не списывались."})
+
+        if action == "reset_user":
+            username = str(body.get("username", "")).strip().lstrip("@").lower()
+            if not username:
+                conn.close()
+                return web.json_response({"ok": False, "message": "Укажи @username игрока"})
+            cur.execute("SELECT user_id, username FROM users WHERE lower(username) = ? LIMIT 1", (username,))
+            target = cur.fetchone()
+            if not target:
+                conn.close()
+                return web.json_response({"ok": False, "message": f"Игрок @{username} не найден"})
+            target_id = int(target[0])
+            cur.execute("DELETE FROM advent_claims WHERE user_id = ?", (target_id,))
+            deleted = cur.rowcount
+            # Сброс по username не меняет персональный переключатель раннего доступа администратора.
+            conn.commit()
+            conn.close()
+            return web.json_response({"ok": True, "message": f"Календарь @{username} сброшен: очищено отметок ({deleted}). Начисленные награды не списывались."})
+
+        conn.close()
+        return web.json_response({"ok": False, "message": "Неизвестное действие"})
+
     async def api_admin_requests(request: web.Request) -> web.Response:
         body = await request.json()
         if not check_admin(body):
@@ -2738,6 +2817,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
     app.router.add_post("/api/admin/popit_preview", api_admin_popit_preview)
     app.router.add_post("/api/admin/reset_easter_2021", api_admin_reset_easter_2021)
+    app.router.add_post("/api/admin/advent_control", api_admin_advent_control)
     app.router.add_post("/api/admin/user_badge", api_admin_user_badge)
     app.router.add_post("/api/admin/scratch_tickets", api_admin_scratch_tickets)
     app.router.add_post("/api/admin/scratch_extra", api_admin_scratch_extra)
