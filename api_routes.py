@@ -379,7 +379,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         ]
 
         cur.execute(
-            "SELECT code, bonus_pct, max_bonus_stars FROM user_pending_deposit_promo WHERE user_id = ?",
+            "SELECT code, bonus_pct, max_bonus_stars, min_deposit_stars FROM user_pending_deposit_promo WHERE user_id = ?",
             (uid,),
         )
         promo_row = cur.fetchone()
@@ -388,6 +388,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 "code": str(promo_row[0]),
                 "bonus_pct": int(promo_row[1]),
                 "max_bonus_stars": int(promo_row[2] or 0),
+                "min_deposit_stars": int(promo_row[3] or 0),
             }
             if promo_row
             else None
@@ -921,14 +922,26 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
         conn = sqlite3.connect(DB_PATH)
         promo_row = conn.execute(
-            "SELECT code, bonus_pct, max_bonus_stars FROM user_pending_deposit_promo WHERE user_id = ?",
+            "SELECT code, bonus_pct, max_bonus_stars, min_deposit_stars FROM user_pending_deposit_promo WHERE user_id = ?",
             (uid,),
         ).fetchone()
         conn.close()
         promo_code = str(promo_row[0]) if promo_row else ""
         promo_pct = int(promo_row[1] or 0) if promo_row else 0
         promo_cap = int(promo_row[2] or 0) if promo_row else 0
-        payload = f"topup:{uid}:{stars}:{uuid.uuid4().hex[:8]}:{promo_code}:{promo_pct}:{promo_cap}"
+        promo_min = int(promo_row[3] or 0) if promo_row else 0
+        if promo_code and promo_min > 0 and stars < promo_min:
+            conn = sqlite3.connect(DB_PATH)
+            pending_pct_row = conn.execute("SELECT bonus_pct FROM user_pending_deposit_promo WHERE user_id = ?", (uid,)).fetchone()
+            conn.close()
+            pct = int(pending_pct_row[0] or 0) if pending_pct_row else promo_pct
+            min_for_bonus = (100 + pct - 1) // pct if pct > 0 else 1
+            required = max(promo_min, min_for_bonus)
+            return web.json_response({"ok": False, "message": f"Для этого промокода нужно пополнить минимум на {promo_min} ★. Чтобы получить хотя бы 1 ★ бонуса при +{pct}%, пополни минимум на {min_for_bonus} ★. Увеличь сумму до {required} ★."})
+        if promo_code and promo_pct > 0 and (stars * promo_pct // 100) < 1:
+            min_for_bonus = (100 + promo_pct - 1) // promo_pct
+            return web.json_response({"ok": False, "message": f"При пополнении {stars} ★ бонус составит меньше 1 ★. Увеличь сумму минимум до {min_for_bonus} ★, чтобы получить 1 ★ бонуса."})
+        payload = f"topup:{uid}:{stars}:{uuid.uuid4().hex[:8]}:{promo_code}:{promo_pct}:{promo_cap}:{promo_min}"
         link = await bot.create_invoice_link(
             title=f"Пополнение GiftezUp ({stars} ★)",
             description=f"Зачисление {stars} ★ на бонусный баланс GiftezUp",
@@ -1807,7 +1820,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         cur.execute(
             """
             SELECT reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases,
-                   COALESCE(bonus_pct, 0), COALESCE(max_bonus_stars, 0)
+                   COALESCE(bonus_pct, 0), COALESCE(max_bonus_stars, 0), COALESCE(min_deposit_stars, 0)
             FROM promocodes
             WHERE code = ?
             """,
@@ -1829,6 +1842,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         reward_cases = int(promo[6] or 0)
         bonus_pct = int(promo[7] or 0)
         max_bonus_stars = int(promo[8] or 0)
+        min_deposit_stars = int(promo[9] or 0)
 
         if uses_count >= max_uses:
             conn.close()
@@ -1845,13 +1859,14 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if reward_type == "deposit_pct" and bonus_pct > 0:
             cur.execute(
                 """
-                INSERT OR REPLACE INTO user_pending_deposit_promo (user_id, code, bonus_pct, max_bonus_stars, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO user_pending_deposit_promo (user_id, code, bonus_pct, max_bonus_stars, min_deposit_stars, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (uid, code, bonus_pct, max_bonus_stars, now),
+                (uid, code, bonus_pct, max_bonus_stars, min_deposit_stars, now),
             )
             cap_txt = f" (макс. +{max_bonus_stars} ★)" if max_bonus_stars > 0 else ""
-            msg = f"Промокод {code} активирован: +{bonus_pct}% к следующему пополнению{cap_txt} на бонусный баланс!"
+            min_txt = f" Минимальное пополнение: {min_deposit_stars} ★." if min_deposit_stars > 0 else ""
+            msg = f"Промокод {code} активирован: +{bonus_pct}% к следующему пополнению{cap_txt}.{min_txt} Бонус на бонусный баланс!"
         elif reward_type == "case" and case_id and reward_cases > 0:
             cur.execute(
                 """
@@ -2676,27 +2691,29 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         reward_cases = int(body.get("reward_cases", 0) or 0)
         bonus_pct = int(body.get("bonus_pct", 0) or 0)
         max_bonus_stars = int(body.get("max_bonus_stars", 0) or 0)
+        min_deposit_stars = int(body.get("min_deposit_stars", 0) or 0)
         max_uses = int(body.get("max_uses", 1) or 1)
 
         if not code or max_uses < 1:
             return web.json_response({"ok": False, "message": "Укажи код и количество активаций"})
 
         if reward_type == "deposit_pct":
-            if bonus_pct < 1 or bonus_pct > 200:
-                return web.json_response({"ok": False, "message": "Укажи процент бонуса к депозиту от 1% до 200%"})
+            if bonus_pct < 1:
+                return web.json_response({"ok": False, "message": "Укажи процент бонуса к депозиту не меньше 1%"})
             conn = sqlite3.connect(DB_PATH)
             conn.execute(
                 """
                 INSERT OR REPLACE INTO promocodes (
-                    code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases, bonus_pct, max_bonus_stars
+                    code, reward_stars, max_uses, uses_count, active, reward_type, case_id, reward_cases, bonus_pct, max_bonus_stars, min_deposit_stars
                 )
-                VALUES (?, 0, ?, 0, 1, 'deposit_pct', '', 0, ?, ?)
+                VALUES (?, 0, ?, 0, 1, 'deposit_pct', '', 0, ?, ?, ?)
                 """,
-                (code, max_uses, bonus_pct, max(0, max_bonus_stars)),
+                (code, max_uses, bonus_pct, max(0, max_bonus_stars), max(0, min_deposit_stars)),
             )
             conn.commit()
             conn.close()
-            return web.json_response({"ok": True, "message": f"Промокод {code} на +{bonus_pct}% к депозиту создан"})
+            min_txt = f", минимум депозита {min_deposit_stars} ★" if min_deposit_stars > 0 else ""
+            return web.json_response({"ok": True, "message": f"Промокод {code} на +{bonus_pct}% к депозиту{min_txt} создан"})
 
         if reward_type == "case":
             cfg = ALL_CASES_CONFIG.get(case_id)

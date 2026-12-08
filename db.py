@@ -247,7 +247,8 @@ def init_db() -> None:
             case_id TEXT DEFAULT '',
             reward_cases INTEGER DEFAULT 0,
             bonus_pct INTEGER DEFAULT 0,
-            max_bonus_stars INTEGER DEFAULT 0
+            max_bonus_stars INTEGER DEFAULT 0,
+            min_deposit_stars INTEGER DEFAULT 0
         )
     """)
     cur.execute("PRAGMA table_info(promocodes)")
@@ -258,6 +259,7 @@ def init_db() -> None:
         "ALTER TABLE promocodes ADD COLUMN reward_cases INTEGER DEFAULT 0",
         "ALTER TABLE promocodes ADD COLUMN bonus_pct INTEGER DEFAULT 0",
         "ALTER TABLE promocodes ADD COLUMN max_bonus_stars INTEGER DEFAULT 0",
+        "ALTER TABLE promocodes ADD COLUMN min_deposit_stars INTEGER DEFAULT 0",
     ]:
         col_name = col_sql.split("ADD COLUMN ")[1].split()[0]
         if col_name not in promo_cols:
@@ -279,9 +281,15 @@ def init_db() -> None:
             code TEXT NOT NULL,
             bonus_pct INTEGER NOT NULL,
             max_bonus_stars INTEGER DEFAULT 0,
+            min_deposit_stars INTEGER DEFAULT 0,
             created_at INTEGER NOT NULL
         )
     """)
+
+    cur.execute("PRAGMA table_info(user_pending_deposit_promo)")
+    pending_promo_cols = {row[1] for row in cur.fetchall()}
+    if "min_deposit_stars" not in pending_promo_cols:
+        cur.execute("ALTER TABLE user_pending_deposit_promo ADD COLUMN min_deposit_stars INTEGER DEFAULT 0")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS pending_drops (
@@ -687,8 +695,14 @@ def verify_init_data(init_data: str) -> dict | None:
     if not hmac.compare_digest(computed_hash, received_hash):
         return None
 
-    auth_date = int(parsed.get("auth_date", "0") or "0")
-    if time.time() - auth_date > 86400 * 3:
+    try:
+        auth_date = int(parsed.get("auth_date", "0") or "0")
+    except (TypeError, ValueError):
+        return None
+
+    now = int(time.time())
+    # Не принимаем подпись с датой из будущего (допуск 60 секунд на рассинхронизацию часов).
+    if auth_date > now + 60 or now - auth_date > 86400 * 3:
         return None
 
     user_raw = parsed.get("user")
