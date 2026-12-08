@@ -1418,9 +1418,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.close()
             return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"})
 
-        # Сбалансированный честный шанс без «невидимой стены», но с защитой бюджета на крупных целях
+        # Небольшой бонус к базовому шансу: +5% относительно, максимум 85%.
         raw_chance = (bet_stars / max(1, target_stars)) * 100.0
-        chance = min(82.0, max(0.5, round(raw_chance, 2)))
+        chance = min(85.0, max(0.5, round(raw_chance * 1.05, 2)))
 
         cur.execute(
             """
@@ -1443,32 +1443,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             same_chance_streak = 1
             same_chance_wins = 0
 
+        # Результат определяется заявленным шансом без скрытых серийных подкруток.
+        won = random.uniform(0.0, 100.0) <= chance
         is_good_chance = chance >= 30.0
-        if chance < 10.0:
-            effective_chance = chance * 0.85
-        elif chance < 30.0:
-            effective_chance = chance * 0.90
-        elif chance < 65.0:
-            effective_chance = chance * 0.92
-        else:
-            effective_chance = min(80.0, chance * 0.90)
-
-        force_win = False
-        if is_good_chance and good_loss_streak >= 3:
-            force_win = True
-
-        force_loss = False
-        if not force_win and same_chance_streak >= 6:
-            win_ratio = same_chance_wins / max(1, same_chance_streak - 1)
-            if chance >= 65.0 and win_ratio > 0.72:
-                force_loss = True
-
-        if force_win:
-            won = True
-        elif force_loss:
-            won = False
-        else:
-            won = random.uniform(0.0, 100.0) <= effective_chance
 
         if is_good_chance:
             good_loss_streak = 0 if won else (good_loss_streak + 1)
