@@ -16,6 +16,7 @@ from config import (
     SCRATCH_COOLDOWN_SEC,
     SCRATCH_EXTRA_ATTEMPT_PRICE,
     SCRATCH_FREE_ATTEMPTS,
+    EVENT_STAGES,
 )
 from db import _parse_badges_raw, is_case_visible_for_user, is_event_unlocked_for_user
 
@@ -52,14 +53,28 @@ def is_admin_scratch_xray_enabled(conn: sqlite3.Connection) -> bool:
     return (row[0] if row else "0") == "1"
 
 
-def add_event_points_from_stars(conn: sqlite3.Connection, uid: int, spent_stars: int) -> None:
-    """Начисляет снежинки (1 снежинка за 2 ★ оборота), если ивент открыт и начисление включено."""
-    pts = spent_stars // 2
+def add_event_points(conn: sqlite3.Connection, uid: int, points: int) -> None:
+    """Начисляет снежинки, пока пользователь не забрал награды всех этапов."""
+    pts = max(0, int(points or 0))
     if pts <= 0 or not is_event_unlocked_for_user(uid):
         return
     if not is_snowflakes_active_in_db(conn):
         return
-    conn.execute("UPDATE users SET event_points = event_points + ? WHERE user_id = ?", (pts, uid))
+
+    cur = conn.cursor()
+    cur.execute("SELECT event_claimed_stage FROM users WHERE user_id = ?", (int(uid),))
+    row = cur.fetchone()
+    claimed_stage = int(row[0] or 0) if row else 0
+    max_stage = max((int(stage.get("stage", 0)) for stage in EVENT_STAGES), default=0)
+    if claimed_stage >= max_stage:
+        return
+
+    conn.execute("UPDATE users SET event_points = event_points + ? WHERE user_id = ?", (pts, int(uid)))
+
+
+def add_event_points_from_stars(conn: sqlite3.Connection, uid: int, spent_stars: int) -> None:
+    """Начисляет 1 снежинку за 2 ★ оборота, пока доступны награды снегопада."""
+    add_event_points(conn, uid, int(spent_stars or 0) // 2)
 
 
 def roll_from_pool(pool: list[dict]) -> dict:

@@ -63,6 +63,7 @@ from db import (
     verify_init_data,
 )
 from game_logic import (
+    add_event_points,
     add_event_points_from_stars,
     build_cases_public_list,
     compute_avalanche_duration_for_crash,
@@ -1148,8 +1149,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             """,
             (now, balances["stars_balance"], balances["wager_left"], uid),
         )
-        if is_event_unlocked_for_user(uid, now) and is_snowflakes_active_in_db(conn):
-            cur.execute("UPDATE users SET event_points = event_points + 2 WHERE user_id = ?", (uid,))
+        # Ежедневный кейс тоже даёт снежинки, но после получения всех этапов начисление прекращается.
+        add_event_points(conn, uid, 2)
         conn.commit()
         conn.close()
 

@@ -55,11 +55,11 @@ GIFTS_CATALOG = {
 }
 
 DAILY_POOL = [
-    {"type": "nothing", "weight": 80.2, "label": "Ничего",       "icon": "nothing.png"},
+    {"type": "nothing", "weight": 80.17, "label": "Ничего",       "icon": "nothing.png"},
     {"type": "stars",   "min": 1, "max": 1,  "weight": 17.4, "label": "1 ★",          "icon": "star"},
     {"type": "stars",   "min": 2, "max": 3,  "weight": 2.1, "label": "2–3 ★",        "icon": "star"},
-    {"type": "gift",    "gift": "bear",      "weight": 0.24, "label": "Мишка (15 ★)", "icon": "bear.png"},
-    {"type": "gift",    "gift": "rose",      "weight": 0.06, "label": "Роза (25 ★)",  "icon": "rose.png"},
+    {"type": "gift",    "gift": "bear",      "weight": 0.264, "label": "Мишка (15 ★)", "icon": "bear.png"},
+    {"type": "gift",    "gift": "rose",      "weight": 0.066, "label": "Роза (25 ★)",  "icon": "rose.png"},
 ]
 
 EVENT_STAGES = [
@@ -84,10 +84,10 @@ ALL_CASES_CONFIG = {
         "badge": "КЛАССИКА",
         "icon": "starter.png",
         "pool": [
-            {"type": "stars", "min": 1, "max": 2, "weight": 87.4, "label": "1–2 ★",        "icon": "star"},
+            {"type": "stars", "min": 1, "max": 2, "weight": 87.268, "label": "1–2 ★",        "icon": "star"},
             {"type": "stars", "min": 3, "max": 4, "weight": 11.28,  "label": "3–4 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "bear",     "weight": 1.02, "label": "Мишка (15 ★)", "icon": "bear.png"},
-            {"type": "gift",  "gift": "rose",     "weight": 0.3, "label": "Роза (25 ★)",  "icon": "rose.png"},
+            {"type": "gift",  "gift": "bear",     "weight": 1.122, "label": "Мишка (15 ★)", "icon": "bear.png"},
+            {"type": "gift",  "gift": "rose",     "weight": 0.33, "label": "Роза (25 ★)",  "icon": "rose.png"},
         ],
     },
     "morozniy": {
@@ -102,11 +102,11 @@ ALL_CASES_CONFIG = {
         "badge": "КЛАССИКА",
         "icon": "morozniy.png",
         "pool": [
-            {"type": "stars", "min": 2, "max": 4,  "weight": 86.2, "label": "2–4 ★",          "icon": "star"},
+            {"type": "stars", "min": 2, "max": 4,  "weight": 85.996, "label": "2–4 ★",          "icon": "star"},
             {"type": "stars", "min": 5, "max": 9,  "weight": 11.76,  "label": "5–9 ★",          "icon": "star"},
-            {"type": "gift",  "gift": "heart",     "weight": 1.38, "label": "Сердце (15 ★)",  "icon": "heart.png"},
-            {"type": "gift",  "gift": "gift",      "weight": 0.48, "label": "Коробка (25 ★)", "icon": "gift.png"},
-            {"type": "gift",  "gift": "bottle",    "weight": 0.18, "label": "Напиток (50 ★)", "icon": "bottle.png"},
+            {"type": "gift",  "gift": "heart",     "weight": 1.518, "label": "Сердце (15 ★)",  "icon": "heart.png"},
+            {"type": "gift",  "gift": "gift",      "weight": 0.528, "label": "Коробка (25 ★)", "icon": "gift.png"},
+            {"type": "gift",  "gift": "bottle",    "weight": 0.198, "label": "Напиток (50 ★)", "icon": "bottle.png"},
         ],
     },
     "sever": {
@@ -121,11 +121,11 @@ ALL_CASES_CONFIG = {
         "badge": "КЛАССИКА",
         "icon": "sever.png",
         "pool": [
-            {"type": "stars", "min": 4,  "max": 10, "weight": 86.2, "label": "4–10 ★",         "icon": "star"},
+            {"type": "stars", "min": 4,  "max": 10, "weight": 86.008, "label": "4–10 ★",         "icon": "star"},
             {"type": "stars", "min": 11, "max": 18, "weight": 11.88,  "label": "11–18 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "cake",       "weight": 1.14, "label": "Торт (50 ★)",    "icon": "cake.png"},
-            {"type": "gift",  "gift": "rocket",     "weight": 0.6, "label": "Ракета (50 ★)",  "icon": "rocket.png"},
-            {"type": "gift",  "gift": "ring",       "weight": 0.18, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "cake",       "weight": 1.254, "label": "Торт (50 ★)",    "icon": "cake.png"},
+            {"type": "gift",  "gift": "rocket",     "weight": 0.66, "label": "Ракета (50 ★)",  "icon": "rocket.png"},
+            {"type": "gift",  "gift": "ring",       "weight": 0.198, "label": "Кольцо (100 ★)", "icon": "ring.png"},
         ],
     },
     "newyear": {
@@ -140,10 +140,10 @@ ALL_CASES_CONFIG = {
         "badge": "КЛАССИКА",
         "icon": "newyear.png",
         "pool": [
-            {"type": "stars", "min": 18,  "max": 35,  "weight": 82, "label": "18–35 ★",           "icon": "star"},
+            {"type": "stars", "min": 18,  "max": 35,  "weight": 81.91, "label": "18–35 ★",           "icon": "star"},
             {"type": "stars", "min": 38,  "max": 62,  "weight": 14.64, "label": "38–62 ★",           "icon": "star"},
             {"type": "stars", "min": 70,  "max": 95,  "weight": 2.28,  "label": "70–95 ★",           "icon": "star"},
-            {"type": "gift",  "gift": "ring",         "weight": 0.9, "label": "Кольцо (100 ★)",    "icon": "ring.png"},
+            {"type": "gift",  "gift": "ring",         "weight": 0.99, "label": "Кольцо (100 ★)",    "icon": "ring.png"},
             {"type": "stars", "min": 140, "max": 190, "weight": 0.18, "label": "Джекпот 140–190 ★", "icon": "star"},
         ],
     },
@@ -160,9 +160,9 @@ ALL_CASES_CONFIG = {
         "badge": "ДО 10 ★",
         "icon": "iney.png",
         "pool": [
-            {"type": "stars", "min": 1, "max": 1, "weight": 80.8, "label": "1 ★",          "icon": "star"},
+            {"type": "stars", "min": 1, "max": 1, "weight": 80.716, "label": "1 ★",          "icon": "star"},
             {"type": "stars", "min": 2, "max": 3, "weight": 18.36, "label": "2–3 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "bear",     "weight": 0.84, "label": "Мишка (15 ★)", "icon": "bear.png"},
+            {"type": "gift",  "gift": "bear",     "weight": 0.924, "label": "Мишка (15 ★)", "icon": "bear.png"},
         ],
     },
     "icicle": {
@@ -178,10 +178,10 @@ ALL_CASES_CONFIG = {
         "badge": "ЗИМА",
         "icon": "icicle.png",
         "pool": [
-            {"type": "stars", "min": 2, "max": 4, "weight": 86.2, "label": "2–4 ★",         "icon": "star"},
+            {"type": "stars", "min": 2, "max": 4, "weight": 86.056, "label": "2–4 ★",         "icon": "star"},
             {"type": "stars", "min": 5, "max": 7, "weight": 12.36, "label": "5–7 ★",         "icon": "star"},
-            {"type": "gift",  "gift": "heart",    "weight": 1.08, "label": "Сердце (15 ★)", "icon": "heart.png"},
-            {"type": "gift",  "gift": "rose",     "weight": 0.36, "label": "Роза (25 ★)",   "icon": "rose.png"},
+            {"type": "gift",  "gift": "heart",    "weight": 1.188, "label": "Сердце (15 ★)", "icon": "heart.png"},
+            {"type": "gift",  "gift": "rose",     "weight": 0.396, "label": "Роза (25 ★)",   "icon": "rose.png"},
         ],
     },
     "ldinka": {
@@ -197,10 +197,10 @@ ALL_CASES_CONFIG = {
         "badge": "ЗИМА",
         "icon": "ldinka.png",
         "pool": [
-            {"type": "stars", "min": 2, "max": 5, "weight": 85.36, "label": "2–5 ★",          "icon": "star"},
+            {"type": "stars", "min": 2, "max": 5, "weight": 85.18, "label": "2–5 ★",          "icon": "star"},
             {"type": "stars", "min": 6, "max": 9, "weight": 12.84, "label": "6–9 ★",          "icon": "star"},
-            {"type": "gift",  "gift": "bear",     "weight": 1.26, "label": "Мишка (15 ★)",   "icon": "bear.png"},
-            {"type": "gift",  "gift": "gift",     "weight": 0.54, "label": "Коробка (25 ★)", "icon": "gift.png"},
+            {"type": "gift",  "gift": "bear",     "weight": 1.386, "label": "Мишка (15 ★)",   "icon": "bear.png"},
+            {"type": "gift",  "gift": "gift",     "weight": 0.594, "label": "Коробка (25 ★)", "icon": "gift.png"},
         ],
     },
     "first_snow": {
@@ -217,10 +217,10 @@ ALL_CASES_CONFIG = {
         "badge": "ВРЕМЕННЫЙ",
         "icon": "first_snow.png",
         "pool": [
-            {"type": "stars", "min": 3, "max": 7,  "weight": 84.4, "label": "3–7 ★",       "icon": "star"},
+            {"type": "stars", "min": 3, "max": 7,  "weight": 84.208, "label": "3–7 ★",       "icon": "star"},
             {"type": "stars", "min": 8, "max": 13, "weight": 13.68, "label": "8–13 ★",      "icon": "star"},
-            {"type": "gift",  "gift": "rose",      "weight": 1.44, "label": "Роза (25 ★)", "icon": "rose.png"},
-            {"type": "gift",  "gift": "cake",      "weight": 0.48, "label": "Торт (50 ★)", "icon": "cake.png"},
+            {"type": "gift",  "gift": "rose",      "weight": 1.584, "label": "Роза (25 ★)", "icon": "rose.png"},
+            {"type": "gift",  "gift": "cake",      "weight": 0.528, "label": "Торт (50 ★)", "icon": "cake.png"},
         ],
     },
     "snow_chest": {
@@ -237,10 +237,10 @@ ALL_CASES_CONFIG = {
         "badge": "ЛИМИТ",
         "icon": "snow_chest.png",
         "pool": [
-            {"type": "stars", "min": 4,  "max": 10, "weight": 83.44, "label": "4–10 ★",         "icon": "star"},
+            {"type": "stars", "min": 4,  "max": 10, "weight": 83.2, "label": "4–10 ★",         "icon": "star"},
             {"type": "stars", "min": 11, "max": 19, "weight": 14.16, "label": "11–19 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "gift",       "weight": 1.68, "label": "Коробка (25 ★)", "icon": "gift.png"},
-            {"type": "gift",  "gift": "rocket",     "weight": 0.72, "label": "Ракета (50 ★)",  "icon": "rocket.png"},
+            {"type": "gift",  "gift": "gift",       "weight": 1.848, "label": "Коробка (25 ★)", "icon": "gift.png"},
+            {"type": "gift",  "gift": "rocket",     "weight": 0.792, "label": "Ракета (50 ★)",  "icon": "rocket.png"},
         ],
     },
     "blizzard": {
@@ -256,10 +256,10 @@ ALL_CASES_CONFIG = {
         "badge": "ПОСТОЯННЫЙ",
         "icon": "blizzard.png",
         "pool": [
-            {"type": "stars", "min": 9,  "max": 18, "weight": 83.2, "label": "9–18 ★",         "icon": "star"},
+            {"type": "stars", "min": 9,  "max": 18, "weight": 82.972, "label": "9–18 ★",         "icon": "star"},
             {"type": "stars", "min": 19, "max": 31, "weight": 14.52, "label": "19–31 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "cake",       "weight": 1.68, "label": "Торт (50 ★)",    "icon": "cake.png"},
-            {"type": "gift",  "gift": "ring",       "weight": 0.6, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "cake",       "weight": 1.848, "label": "Торт (50 ★)",    "icon": "cake.png"},
+            {"type": "gift",  "gift": "ring",       "weight": 0.66, "label": "Кольцо (100 ★)", "icon": "ring.png"},
         ],
     },
     "winter_safe": {
@@ -276,10 +276,10 @@ ALL_CASES_CONFIG = {
         "badge": "ЛИМИТ",
         "icon": "winter_safe.png",
         "pool": [
-            {"type": "stars", "min": 13, "max": 24, "weight": 82.48, "label": "13–24 ★",        "icon": "star"},
+            {"type": "stars", "min": 13, "max": 24, "weight": 82.204, "label": "13–24 ★",        "icon": "star"},
             {"type": "stars", "min": 25, "max": 42, "weight": 14.76, "label": "25–42 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "bottle",     "weight": 1.86, "label": "Напиток (50 ★)", "icon": "bottle.png"},
-            {"type": "gift",  "gift": "ring",       "weight": 0.9, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "bottle",     "weight": 2.046, "label": "Напиток (50 ★)", "icon": "bottle.png"},
+            {"type": "gift",  "gift": "ring",       "weight": 0.99, "label": "Кольцо (100 ★)", "icon": "ring.png"},
         ],
     },
     "pre_newyear": {
@@ -296,9 +296,9 @@ ALL_CASES_CONFIG = {
         "badge": "СЕЗОН",
         "icon": "pre_newyear.png",
         "pool": [
-            {"type": "stars", "min": 20, "max": 36,  "weight": 82, "label": "20–36 ★",        "icon": "star"},
+            {"type": "stars", "min": 20, "max": 36,  "weight": 81.772, "label": "20–36 ★",        "icon": "star"},
             {"type": "stars", "min": 38, "max": 58,  "weight": 15.12, "label": "38–58 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "ring",        "weight": 2.28, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "ring",        "weight": 2.508, "label": "Кольцо (100 ★)", "icon": "ring.png"},
             {"type": "stars", "min": 90, "max": 120, "weight": 0.6, "label": "90–120 ★",       "icon": "star"},
         ],
     },
@@ -315,9 +315,9 @@ ALL_CASES_CONFIG = {
         "badge": "VIP",
         "icon": "abs_zero.png",
         "pool": [
-            {"type": "stars", "min": 26,  "max": 46,  "weight": 81.4, "label": "26–46 ★",        "icon": "star"},
+            {"type": "stars", "min": 26,  "max": 46,  "weight": 81.16, "label": "26–46 ★",        "icon": "star"},
             {"type": "stars", "min": 48,  "max": 74,  "weight": 15.48, "label": "48–74 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "ring",         "weight": 2.4, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "ring",         "weight": 2.64, "label": "Кольцо (100 ★)", "icon": "ring.png"},
             {"type": "stars", "min": 110, "max": 150, "weight": 0.72, "label": "110–150 ★",      "icon": "star"},
         ],
     },
@@ -335,9 +335,9 @@ ALL_CASES_CONFIG = {
         "badge": "ЛИМИТ",
         "icon": "winter_crown.png",
         "pool": [
-            {"type": "stars", "min": 36,  "max": 64,  "weight": 81.04, "label": "36–64 ★",        "icon": "star"},
+            {"type": "stars", "min": 36,  "max": 64,  "weight": 80.782, "label": "36–64 ★",        "icon": "star"},
             {"type": "stars", "min": 66,  "max": 98,  "weight": 15.6, "label": "66–98 ★",        "icon": "star"},
-            {"type": "gift",  "gift": "ring",         "weight": 2.58, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "ring",         "weight": 2.838, "label": "Кольцо (100 ★)", "icon": "ring.png"},
             {"type": "stars", "min": 145, "max": 200, "weight": 0.78, "label": "145–200 ★",      "icon": "star"},
         ],
     },
@@ -355,9 +355,9 @@ ALL_CASES_CONFIG = {
         "badge": "150 ★ MAX",
         "icon": "ice_throne.png",
         "pool": [
-            {"type": "stars", "min": 55,  "max": 92,  "weight": 80.56, "label": "55–92 ★",        "icon": "star"},
+            {"type": "stars", "min": 55,  "max": 92,  "weight": 80.29, "label": "55–92 ★",        "icon": "star"},
             {"type": "stars", "min": 95,  "max": 142, "weight": 15.84, "label": "95–142 ★",       "icon": "star"},
-            {"type": "gift",  "gift": "ring",         "weight": 2.7, "label": "Кольцо (100 ★)", "icon": "ring.png"},
+            {"type": "gift",  "gift": "ring",         "weight": 2.97, "label": "Кольцо (100 ★)", "icon": "ring.png"},
             {"type": "stars", "min": 200, "max": 270, "weight": 0.9, "label": "200–270 ★",      "icon": "star"},
         ],
     },
