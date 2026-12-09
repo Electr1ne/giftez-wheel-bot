@@ -5,13 +5,15 @@ import random
 import sqlite3
 import time
 import uuid
+import aiohttp
 
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, WebAppInfo
-from aiohttp import web
+from aiohttp import ClientSession, web
 
 from config import (
     ADMIN_IDS,
+    BOT_TOKEN,
     ALL_CASES_CONFIG,
     AV_CRASH_PAUSE_SEC,
     AV_SLOT_LEN,
@@ -2848,6 +2850,99 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             if own_conn:
                 db.close()
 
+    # Telegram profile-photo cache. Only the server knows BOT_TOKEN.
+    _telegram_avatar_cache = {}
+    _telegram_avatar_locks = {}
+    _telegram_avatar_cache_ttl = 6 * 60 * 60
+
+    async def api_telegram_avatar(request: web.Request) -> web.Response:
+        try:
+            user_id = int(request.match_info.get("user_id", "0"))
+        except (TypeError, ValueError):
+            return web.Response(status=400)
+        if user_id <= 0 or not BOT_TOKEN:
+            return web.Response(status=404)
+
+        now = time.time()
+        cached = _telegram_avatar_cache.get(user_id)
+        if cached and cached[0] > now:
+            if cached[1] is None:
+                return web.Response(status=404)
+            return web.Response(
+                body=cached[1], content_type=cached[2],
+                headers={"Cache-Control": "public, max-age=3600"}
+            )
+
+        lock = _telegram_avatar_locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            cached = _telegram_avatar_cache.get(user_id)
+            if cached and cached[0] > time.time():
+                if cached[1] is None:
+                    return web.Response(status=404)
+                return web.Response(
+                    body=cached[1], content_type=cached[2],
+                    headers={"Cache-Control": "public, max-age=3600"}
+                )
+
+            api_base = f"https://api.telegram.org/bot{BOT_TOKEN}"
+            try:
+                timeout = aiohttp.ClientTimeout(total=12)
+                async with ClientSession(timeout=timeout) as session:
+                    async with session.get(
+                        f"{api_base}/getUserProfilePhotos",
+                        params={"user_id": user_id, "limit": 1}
+                    ) as resp:
+                        if resp.status != 200:
+                            return web.Response(status=404)
+                        photos_result = await resp.json()
+                    if not photos_result.get("ok"):
+                        return web.Response(status=404)
+                    photos = (photos_result.get("result") or {}).get("photos") or []
+                    if not photos or not photos[0]:
+                        _telegram_avatar_cache[user_id] = (
+                            time.time() + _telegram_avatar_cache_ttl, None, None
+                        )
+                        return web.Response(status=404)
+
+                    # The last size in a photo group is normally the largest.
+                    photo = photos[0][-1]
+                    file_id = photo.get("file_id")
+                    if not file_id:
+                        return web.Response(status=404)
+                    async with session.get(
+                        f"{api_base}/getFile", params={"file_id": file_id}
+                    ) as resp:
+                        if resp.status != 200:
+                            return web.Response(status=404)
+                        file_result = await resp.json()
+                    file_path = (file_result.get("result") or {}).get("file_path")
+                    if not file_result.get("ok") or not file_path:
+                        return web.Response(status=404)
+                    async with session.get(
+                        f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+                    ) as resp:
+                        if resp.status != 200:
+                            return web.Response(status=404)
+                        image_data = await resp.read()
+                        content_type = resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
+                if not image_data or len(image_data) > 5 * 1024 * 1024:
+                    return web.Response(status=404)
+                if content_type not in ("image/jpeg", "image/png", "image/webp"):
+                    content_type = "image/jpeg"
+                _telegram_avatar_cache[user_id] = (
+                    time.time() + _telegram_avatar_cache_ttl, image_data, content_type
+                )
+                return web.Response(
+                    body=image_data, content_type=content_type,
+                    headers={"Cache-Control": "public, max-age=3600"}
+                )
+            except Exception:
+                # Missing/temporarily unavailable Telegram photos fall back to initials.
+                return web.Response(status=404)
+            finally:
+                if not lock.locked():
+                    _telegram_avatar_locks.pop(user_id, None)
+
     def arena_connect():
         conn = sqlite3.connect(DB_PATH, timeout=10)
         conn.row_factory = sqlite3.Row
@@ -2869,6 +2964,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if "avatar" not in cols:
             conn.execute("ALTER TABLE arena_bets ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
         conn.execute("INSERT OR IGNORE INTO arena_round(id, round_id, status) VALUES(1,1,'waiting')")
+        # Finish schema initialization before API handlers start their own
+        # BEGIN IMMEDIATE transaction. sqlite3 starts an implicit transaction
+        # for the INSERT/ALTER statements above.
+        conn.commit()
         return conn
 
     def arena_advance(conn, now):
@@ -3093,7 +3192,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             user = conn.execute("SELECT stars_balance FROM users WHERE user_id=?", (uid,)).fetchone()
             pot = sum(int(b["amount"]) for b in bets)
             players = [{
-                "user_id": int(b["user_id"]), "name": b["name"] or "Игрок", "avatar": b["avatar"] or "",
+                "user_id": int(b["user_id"]), "name": b["name"] or "Игрок",
+                "avatar": f"/api/avatar/{int(b['user_id'])}" if int(b["user_id"]) > 0 else "",
                 "amount": int(b["amount"]),
                 "chance": round(int(b["amount"]) * 100 / pot, 2) if pot else 0
             } for b in bets]
@@ -3131,7 +3231,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if amount < 1:
             return web.json_response({"ok": False, "message": "Минимальная ставка — 1 звезда"}, status=400)
         name = (tg_user.get("first_name") or tg_user.get("username") or "Игрок")[:40]
-        avatar = str(tg_user.get("photo_url") or "")[:500]
+        avatar = f"/api/avatar/{uid}"
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), name)
         conn = arena_connect()
         try:
@@ -3176,6 +3276,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
     app.router.add_post("/api/admin/arena_release/action", api_admin_arena_release_action)
     app.router.add_post("/api/admin/arena_bot/get", api_admin_arena_bot_get)
     app.router.add_post("/api/admin/arena_bot/save", api_admin_arena_bot_save)
+    app.router.add_get("/api/avatar/{user_id}", api_telegram_avatar)
     app.router.add_post("/api/arena/state", api_arena_state)
     app.router.add_post("/api/arena/bet", api_arena_bet)
     app.router.add_post("/api/state", api_state)
