@@ -2818,7 +2818,366 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 failed_count += 1
         return web.json_response({"ok": True, "sent": sent_count, "failed": failed_count, "total": len(user_ids)})
 
+
+    ARENA_BOT_DEFAULTS = {
+        "enabled": True,
+        "wait_seconds": 300,
+        "higher_chance": 75,
+        "max_multiplier": 3,
+        "min_stake": 1,
+        "max_stake": 1000,
+    }
+
+    def arena_bot_settings(conn=None):
+        own_conn = conn is None
+        db = conn or sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = db.execute("SELECT value FROM app_settings WHERE key='arena_bot_config'").fetchone()
+            saved = json.loads(row[0]) if row and row[0] else {}
+            cfg = {**ARENA_BOT_DEFAULTS, **(saved if isinstance(saved, dict) else {})}
+            cfg["enabled"] = bool(cfg["enabled"])
+            cfg["wait_seconds"] = max(30, min(3600, int(cfg["wait_seconds"])))
+            cfg["higher_chance"] = max(0, min(100, int(cfg["higher_chance"])))
+            cfg["max_multiplier"] = max(1, min(20, int(cfg["max_multiplier"])))
+            cfg["min_stake"] = max(1, min(100000, int(cfg["min_stake"])))
+            cfg["max_stake"] = max(cfg["min_stake"], min(100000, int(cfg["max_stake"])))
+            return cfg
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return dict(ARENA_BOT_DEFAULTS)
+        finally:
+            if own_conn:
+                db.close()
+
+    def arena_connect():
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("""CREATE TABLE IF NOT EXISTS arena_round (
+            id INTEGER PRIMARY KEY CHECK(id=1), round_id INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'waiting', ends_at REAL NOT NULL DEFAULT 0,
+            winner_uid INTEGER, winner_name TEXT DEFAULT '', pot INTEGER NOT NULL DEFAULT 0, waiting_since REAL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS arena_bets (
+            round_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            name TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', amount INTEGER NOT NULL,
+            PRIMARY KEY(round_id, user_id)
+        )""")
+        round_cols = {r[1] for r in conn.execute("PRAGMA table_info(arena_round)").fetchall()}
+        if "waiting_since" not in round_cols:
+            conn.execute("ALTER TABLE arena_round ADD COLUMN waiting_since REAL")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(arena_bets)").fetchall()}
+        if "avatar" not in cols:
+            conn.execute("ALTER TABLE arena_bets ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+        conn.execute("INSERT OR IGNORE INTO arena_round(id, round_id, status) VALUES(1,1,'waiting')")
+        return conn
+
+    def arena_advance(conn, now):
+        row = conn.execute("SELECT * FROM arena_round WHERE id=1").fetchone()
+        bets = conn.execute(
+            "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC",
+            (row["round_id"],)
+        ).fetchall()
+        status = row["status"]
+
+        # Add a virtual GiftezUP opponent only after the configured wait timeout.
+        # Its stake affects the pot and odds only; it is never debited from a real balance.
+        if status == "waiting" and len(bets) == 1 and int(bets[0]["user_id"]) > 0:
+            bot_cfg = arena_bot_settings(conn)
+            waiting_since = row["waiting_since"]
+            if waiting_since is None:
+                waiting_since = now
+                conn.execute("UPDATE arena_round SET waiting_since=? WHERE id=1", (waiting_since,))
+            elif bot_cfg["enabled"] and now - float(waiting_since) >= bot_cfg["wait_seconds"]:
+                player_amount = int(bets[0]["amount"])
+                can_go_lower = player_amount > bot_cfg["min_stake"]
+                higher_low = max(player_amount + 1, bot_cfg["min_stake"])
+                higher_high = min(bot_cfg["max_stake"], player_amount * bot_cfg["max_multiplier"])
+                can_go_higher = higher_low <= higher_high
+                choose_higher = random.randint(1, 100) <= bot_cfg["higher_chance"]
+                if (choose_higher and can_go_higher) or (not can_go_lower and can_go_higher):
+                    bot_amount = random.randint(higher_low, higher_high)
+                elif can_go_lower:
+                    lower_low = bot_cfg["min_stake"]
+                    lower_high = min(bot_cfg["max_stake"], player_amount - 1)
+                    bot_amount = random.randint(lower_low, lower_high)
+                else:
+                    # If configured limits make both directions impossible, keep a valid virtual stake.
+                    bot_amount = max(1, min(bot_cfg["max_stake"], player_amount))
+                bot_amount = max(1, min(bot_cfg["max_stake"], int(bot_amount)))
+                conn.execute(
+                    "INSERT OR IGNORE INTO arena_bets(round_id,user_id,name,avatar,amount) VALUES(?, -1, 'GiftezUP', '', ?)",
+                    (int(row["round_id"]), bot_amount)
+                )
+                bets = conn.execute(
+                    "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC",
+                    (row["round_id"],)
+                ).fetchall()
+
+        total = sum(int(b["amount"]) for b in bets)
+        if status == "waiting" and len(bets) >= 2:
+            conn.execute("UPDATE arena_round SET status='open', ends_at=?, waiting_since=NULL WHERE id=1", (now + 10,))
+        elif status == "open" and now >= row["ends_at"]:
+            conn.execute("UPDATE arena_round SET status='locked', ends_at=? WHERE id=1", (now + 3,))
+        elif status == "locked" and now >= row["ends_at"]:
+            if total > 0 and bets:
+                pick = random.randint(1, total)
+                acc, winner = 0, bets[-1]
+                for b in bets:
+                    acc += int(b["amount"])
+                    if pick <= acc:
+                        winner = b
+                        break
+                conn.execute(
+                    "UPDATE arena_round SET status='rolling', ends_at=?, winner_uid=?, winner_name=?, pot=? WHERE id=1",
+                    (now + 5, int(winner["user_id"]), winner["name"], total)
+                )
+            else:
+                conn.execute("UPDATE arena_round SET status='waiting', ends_at=0, waiting_since=NULL WHERE id=1")
+        elif status == "rolling" and now >= row["ends_at"]:
+            winner_uid = row["winner_uid"]
+            pot = int(row["pot"] or total)
+            if winner_uid and int(winner_uid) > 0 and pot:
+                conn.execute(
+                    "UPDATE users SET stars_balance=stars_balance+?, wager_left=wager_left+? WHERE user_id=?",
+                    (pot, pot, winner_uid)
+                )
+            conn.execute("UPDATE arena_round SET status='result', ends_at=? WHERE id=1", (now + 2.5,))
+        elif status == "result" and now >= row["ends_at"]:
+            conn.execute(
+                "UPDATE arena_round SET round_id=round_id+1,status='waiting',ends_at=0,winner_uid=NULL,winner_name='',pot=0,waiting_since=NULL WHERE id=1"
+            )
+            conn.execute("DELETE FROM arena_bets WHERE round_id < (SELECT round_id FROM arena_round WHERE id=1)")
+        return conn.execute("SELECT * FROM arena_round WHERE id=1").fetchone()
+
+    def arena_release_settings():
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = conn.execute("SELECT value FROM app_settings WHERE key='arena_release_config'").fetchone()
+            cfg = json.loads(row[0]) if row and row[0] else {}
+        finally:
+            conn.close()
+        # First launch is intentionally hidden until an administrator publishes it.
+        return {
+            "visible": bool(cfg.get("visible", False)),
+            "permanent": bool(cfg.get("permanent", False)),
+            "publish_button_hidden": bool(cfg.get("publish_button_hidden", False)),
+            "admin_visible": bool(cfg.get("admin_visible", False)),
+            "admin_hidden": bool(cfg.get("admin_hidden", False)),
+        }
+
+    async def api_arena_visibility(request: web.Request) -> web.Response:
+        # GET exposes only the public release state; POST may additionally expose an admin-only preview.
+        cfg = arena_release_settings()
+        is_admin = False
+        if request.method == "POST":
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            is_admin = bool(check_admin(body))
+        visible = ((cfg["admin_visible"] or cfg["visible"]) and not cfg["admin_hidden"]) if is_admin else cfg["visible"]
+        return web.json_response({"ok": True, "visible": visible, "public_visible": cfg["visible"],
+                                  "admin_visible": cfg["admin_visible"], "permanent": cfg["permanent"]},
+                                 headers={"Cache-Control":"no-store, no-cache, must-revalidate, max-age=0"})
+
+    async def api_admin_arena_release_get(request: web.Request) -> web.Response:
+        body = await request.json()
+        if not check_admin(body):
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+        return web.json_response({"ok": True, "settings": arena_release_settings()})
+
+    async def api_admin_arena_release_action(request: web.Request) -> web.Response:
+        body = await request.json()
+        if not check_admin(body):
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+        action = str(body.get("action") or "")
+        cfg = arena_release_settings()
+        # Admin-only preview remains independently manageable, even after public release is locked.
+        if action == "admin_show":
+            cfg["admin_visible"] = True
+            cfg["admin_hidden"] = False
+        elif action == "admin_hide":
+            cfg["admin_visible"] = False
+            cfg["admin_hidden"] = True
+        elif cfg["permanent"]:
+            return web.json_response({"ok": False, "message": "Арена уже закреплена навсегда; управление публичным релизом отключено"}, status=409)
+        elif action == "hide":
+            cfg["visible"] = False
+        elif action == "publish":
+            if cfg["publish_button_hidden"]:
+                return web.json_response({"ok": False, "message": "Кнопка выкладки отключена. Сначала верните её или закрепите релиз навсегда."}, status=409)
+            cfg["visible"] = True
+        elif action == "hide_publish_button":
+            if not cfg["visible"]:
+                return web.json_response({"ok": False, "message": "Сначала выкатите Арену для всех"}, status=409)
+            cfg["publish_button_hidden"] = True
+        elif action == "show_publish_button":
+            if not cfg["visible"]:
+                return web.json_response({"ok": False, "message": "Арена сейчас скрыта"}, status=409)
+            cfg["publish_button_hidden"] = False
+        elif action == "permanent":
+            cfg["visible"] = True
+            cfg["permanent"] = True
+            cfg["publish_button_hidden"] = True
+        else:
+            return web.json_response({"ok": False, "message": "Неизвестное действие"}, status=400)
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES('arena_release_config',?)",
+                         (json.dumps(cfg, ensure_ascii=False),))
+            conn.commit()
+        finally:
+            conn.close()
+        messages = {
+            "hide": "Арена скрыта для всех игроков",
+            "publish": "Арена выкачена для всех игроков",
+            "hide_publish_button": "Кнопка выкладки скрыта из админки",
+            "show_publish_button": "Кнопка выкладки снова доступна",
+            "permanent": "Арена закреплена навсегда. Управление скрытием и выкладкой отключено",
+            "admin_show": "Арена включена только для администратора",
+            "admin_hide": "Арена скрыта и для администратора",
+        }
+        return web.json_response({"ok": True, "settings": cfg, "message": messages[action]})
+
+    async def api_admin_arena_bot_get(request: web.Request) -> web.Response:
+        body = await request.json()
+        if not check_admin(body):
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+        return web.json_response({"ok": True, "settings": arena_bot_settings()})
+
+    async def api_admin_arena_bot_save(request: web.Request) -> web.Response:
+        body = await request.json()
+        if not check_admin(body):
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+        try:
+            cfg = {
+                "enabled": bool(body.get("enabled", True)),
+                "wait_seconds": max(30, min(3600, int(body.get("wait_seconds", 300)))),
+                "higher_chance": max(0, min(100, int(body.get("higher_chance", 75)))),
+                "max_multiplier": max(1, min(20, int(body.get("max_multiplier", 3)))),
+                "min_stake": max(1, min(100000, int(body.get("min_stake", 1)))),
+                "max_stake": max(1, min(100000, int(body.get("max_stake", 1000)))),
+            }
+            cfg["max_stake"] = max(cfg["min_stake"], cfg["max_stake"])
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "message": "Проверь числовые настройки бота"}, status=400)
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES('arena_bot_config',?)", (json.dumps(cfg, ensure_ascii=False),))
+            conn.commit()
+        finally:
+            conn.close()
+        return web.json_response({"ok": True, "settings": cfg, "message": "Настройки бота Арены сохранены"})
+
+    async def api_arena_state(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        release_cfg = arena_release_settings()
+        if not ((release_cfg["visible"] or (uid in ADMIN_IDS and release_cfg["admin_visible"])) and not (uid in ADMIN_IDS and release_cfg["admin_hidden"])):
+            return web.json_response({"ok": False, "message": "Арена пока недоступна"}, status=404)
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+        conn = arena_connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = arena_advance(conn, time.time())
+            bets = conn.execute(
+                "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC",
+                (row["round_id"],)
+            ).fetchall()
+            user = conn.execute("SELECT stars_balance FROM users WHERE user_id=?", (uid,)).fetchone()
+            pot = sum(int(b["amount"]) for b in bets)
+            players = [{
+                "user_id": int(b["user_id"]), "name": b["name"] or "Игрок", "avatar": b["avatar"] or "",
+                "amount": int(b["amount"]),
+                "chance": round(int(b["amount"]) * 100 / pot, 2) if pot else 0
+            } for b in bets]
+            result = {
+                "ok": True, "round_id": int(row["round_id"]), "status": row["status"],
+                "ends_at": float(row["ends_at"] or 0), "server_time": time.time(),
+                "pot": pot, "players": players, "winner_uid": row["winner_uid"],
+                "winner_name": row["winner_name"], "balance": int(user["stars_balance"] or 0) if user else 0,
+                "my_uid": uid, "my_bet": next((x["amount"] for x in players if x["user_id"] == uid), 0)
+            }
+            conn.commit()
+            return web.json_response(result, headers={"Cache-Control":"no-store"})
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    async def api_arena_bet(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        release_cfg = arena_release_settings()
+        if not ((release_cfg["visible"] or (uid in ADMIN_IDS and release_cfg["admin_visible"])) and not (uid in ADMIN_IDS and release_cfg["admin_hidden"])):
+            return web.json_response({"ok": False, "message": "Арена пока недоступна"}, status=404)
+        try:
+            amount = int(body.get("amount", 0))
+        except (TypeError, ValueError):
+            amount = 0
+        if amount < 1:
+            return web.json_response({"ok": False, "message": "Минимальная ставка — 1 звезда"}, status=400)
+        name = (tg_user.get("first_name") or tg_user.get("username") or "Игрок")[:40]
+        avatar = str(tg_user.get("photo_url") or "")[:500]
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), name)
+        conn = arena_connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = arena_advance(conn, now)
+            if row["status"] not in ("waiting", "open"):
+                conn.rollback()
+                return web.json_response({"ok":False,"message":"Приём ставок закрыт. Дождитесь следующего раунда."},status=409)
+            balrow = conn.execute("SELECT stars_balance,wager_left FROM users WHERE user_id=?", (uid,)).fetchone()
+            balance = int(balrow["stars_balance"] or 0) if balrow else 0
+            if balance < amount:
+                conn.rollback()
+                return web.json_response({"ok":False,"message":"Недостаточно звёзд на балансе"},status=400)
+            conn.execute(
+                "UPDATE users SET stars_balance=stars_balance-?, wager_left=MAX(0,wager_left-MIN(wager_left,?)) WHERE user_id=?",
+                (amount, amount, uid)
+            )
+            conn.execute(
+                """INSERT INTO arena_bets(round_id,user_id,name,avatar,amount) VALUES(?,?,?,?,?)
+                   ON CONFLICT(round_id,user_id) DO UPDATE SET amount=amount+excluded.amount,name=excluded.name,avatar=CASE WHEN excluded.avatar<>'' THEN excluded.avatar ELSE arena_bets.avatar END""",
+                (int(row["round_id"]), uid, name, avatar, amount)
+            )
+            # Start matchmaking timeout after the first real player's bet.
+            conn.execute(
+                "UPDATE arena_round SET waiting_since=COALESCE(waiting_since, ?) WHERE id=1 AND status='waiting'",
+                (now,)
+            )
+            arena_advance(conn, now)
+            conn.commit()
+            return web.json_response({"ok":True,"message":"Ставка принята"})
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     app.router.add_get("/api/system-modes", api_public_system_modes)
+    app.router.add_get("/api/arena/visibility", api_arena_visibility)
+    app.router.add_post("/api/arena/visibility", api_arena_visibility)
+    app.router.add_post("/api/admin/arena_release/get", api_admin_arena_release_get)
+    app.router.add_post("/api/admin/arena_release/action", api_admin_arena_release_action)
+    app.router.add_post("/api/admin/arena_bot/get", api_admin_arena_bot_get)
+    app.router.add_post("/api/admin/arena_bot/save", api_admin_arena_bot_save)
+    app.router.add_post("/api/arena/state", api_arena_state)
+    app.router.add_post("/api/arena/bet", api_arena_bet)
     app.router.add_post("/api/state", api_state)
     app.router.add_post("/api/bonus/advent/state", api_bonus_advent_state)
     app.router.add_post("/api/bonus/advent/claim", api_bonus_advent_claim)

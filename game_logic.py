@@ -105,15 +105,16 @@ def roll_from_pool(pool: list[dict]) -> dict:
             "label": chosen.get("label") if amt == 100 and "x2" in str(chosen.get("label", "")) else f"{amt} ★",
             "icon": "star",
         }
+    # All gift prizes are credited as stars; no inventory items are created.
     g_key = chosen["gift"]
-    g_meta = GIFTS_CATALOG.get(g_key, {"name": g_key, "stars": 15, "icon": "bear.png"})
+    g_meta = GIFTS_CATALOG.get(g_key, {"name": g_key, "stars": 15})
     g_stars = int(g_meta["stars"])
     return {
-        "drop_type": "gift",
-        "gift_id": g_key,
+        "drop_type": "stars",
+        "gift_id": "stars",
         "stars_amount": g_stars,
-        "label": f"{g_meta['name']} ({g_stars} ★)",
-        "icon": g_meta["icon"],
+        "label": f"{g_stars} ★",
+        "icon": "star",
     }
 
 
