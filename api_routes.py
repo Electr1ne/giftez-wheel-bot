@@ -3028,7 +3028,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                         break
                 conn.execute(
                     "UPDATE arena_round SET status='rolling', ends_at=?, winner_uid=?, winner_name=?, pot=? WHERE id=1",
-                    (now + 5, int(winner["user_id"]), winner["name"], total)
+                    (now + 10, int(winner["user_id"]), winner["name"], total)
                 )
             else:
                 conn.execute("UPDATE arena_round SET status='waiting', ends_at=0, waiting_since=NULL WHERE id=1")
