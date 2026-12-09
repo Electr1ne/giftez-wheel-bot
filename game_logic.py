@@ -125,7 +125,7 @@ def build_cases_public_list(conn: sqlite3.Connection, uid: int) -> list[dict]:
     result = [
         {
             "id": "daily",
-            "name": "Ежедневный",
+            "name": "Ежедневный кейс",
             "price": 0,
             "free_opens": 0,
             "is_daily": True,

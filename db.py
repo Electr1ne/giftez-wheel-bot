@@ -12,6 +12,8 @@ from config import (
     BOT_TOKEN,
     DB_PATH,
     EVENT_START_TS,
+    EVENT_END_TS,
+    POPIT_RELEASE_TS,
 )
 
 IDEA_COOLDOWN_NORMAL_SEC = 30 * 60
@@ -532,6 +534,10 @@ def set_popit_preview(scope: str, enabled: bool) -> dict:
 
 def is_preview_unlocked_for_user(uid: int, modes: dict | None = None) -> bool:
     m = modes or get_system_modes()
+    now = int(time.time())
+    # Автоматический релиз для игроков в полночь 1 января по Москве.
+    if now >= POPIT_RELEASE_TS:
+        return True
     if m.get("popit_preview_public", False):
         return True
     if int(uid) in ADMIN_IDS and m.get("popit_preview_admin", False):
@@ -559,6 +565,9 @@ def resolve_user_ui_version(uid: int, modes: dict | None = None) -> str:
 
 def is_event_unlocked_for_user(uid: int, now_ts: int | None = None) -> bool:
     now = now_ts if now_ts is not None else int(time.time())
+    # После дедлайна ивент закрыт для всех, включая администратора.
+    if now >= EVENT_END_TS:
+        return False
     if now >= EVENT_START_TS:
         return True
     if uid in ADMIN_IDS and resolve_user_ui_version(uid) == "v2":
@@ -569,10 +578,20 @@ def is_event_unlocked_for_user(uid: int, now_ts: int | None = None) -> bool:
 def is_case_visible_for_user(cfg: dict, uid: int, now_ts: int) -> bool:
     if not cfg.get("is_winter_new"):
         return True
+
+    starts_at = int(cfg.get("starts_at", 0) or 0)
+    if starts_at > 0 and now_ts < starts_at:
+        return False
+
+    # Временные кейсы остаются доступны до общего окончания сезона:
+    # 1 января 2027 года, 00:00 по Москве.
     ends_at = int(cfg.get("ends_at", 0) or 0)
+    if not ends_at and cfg.get("availability") == "timed":
+        ends_at = EVENT_END_TS
     if ends_at > 0 and now_ts >= ends_at:
         return False
-    return is_event_unlocked_for_user(uid, now_ts)
+
+    return True
 
 
 def _parse_badges_raw(raw: str | None) -> list[str]:

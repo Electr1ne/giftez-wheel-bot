@@ -29,6 +29,7 @@ SCRATCH_CONSOLATION_MAX = 6
 # Старт зимнего ивента: 1 декабря 2026, 00:00:00 МСК (UTC+3) == 30 ноября 2026, 21:00:00 UTC
 EVENT_START_TS = 1796072400
 EVENT_END_TS = 1798750800  # 1 января 2027, 00:00:00 МСК
+POPIT_RELEASE_TS = 1798750800  # Поп-ит откроется всем 1 января 2027, 00:00 МСК
 
 # Параметры общего цикла игры «Лавина» (синхронизировано с avalanche.html)
 AV_WAIT_SEC = 5.0
@@ -62,13 +63,14 @@ DAILY_POOL = [
 ]
 
 EVENT_STAGES = [
-    {"stage": 1, "points": 60,   "reward_stars": 2,  "title": "Первый иней"},
-    {"stage": 2, "points": 180,  "reward_stars": 5,  "title": "Холодный ветер"},
-    {"stage": 3, "points": 420,  "reward_stars": 12, "title": "Ледяной рубеж"},
-    {"stage": 4, "points": 850,  "reward_stars": 25, "title": "Полярная ночь"},
-    {"stage": 5, "points": 1600, "reward_stars": 50, "title": "Повелитель вьюги"},
+    {"stage": 1, "points": 60,   "reward_stars": 4,  "reward_scratches": 1, "title": "Первый иней"},
+    {"stage": 2, "points": 160,  "reward_stars": 6,  "reward_case_id": "starter", "reward_case_name": "Стартовый", "title": "Холодный ветер"},
+    {"stage": 3, "points": 320,  "reward_stars": 10, "reward_scratches": 1, "title": "Ледяной рубеж"},
+    {"stage": 4, "points": 520,  "reward_stars": 15, "reward_case_id": "morozniy", "reward_case_name": "Морозный", "title": "Снежная буря"},
+    {"stage": 5, "points": 760, "reward_stars": 20, "reward_scratches": 1, "title": "Полярная ночь"},
+    {"stage": 6, "points": 1050, "reward_stars": 25, "reward_case_id": "sever", "reward_case_name": "Северный", "title": "Сердце зимы"},
+    {"stage": 7, "points": 1400, "reward_stars": 32, "reward_scratches": 2, "reward_case_id": "starter", "reward_case_name": "Стартовый", "title": "Повелитель вьюги"},
 ]
-
 ALL_CASES_CONFIG = {
     "starter": {
         "id": "starter",
@@ -211,7 +213,7 @@ ALL_CASES_CONFIG = {
         "availability": "timed",
         "is_winter_new": True,
         "starts_at": EVENT_START_TS,
-        "ends_at": EVENT_START_TS + 14 * 86400,
+        "ends_at": EVENT_END_TS,
         "badge": "ВРЕМЕННЫЙ",
         "icon": "first_snow.png",
         "pool": [

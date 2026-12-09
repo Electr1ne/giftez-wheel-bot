@@ -327,6 +327,22 @@ async def notify_user_idea_reviewed(bot: Bot, idea: dict) -> None:
 
 
 def register_api_routes(app: web.Application, bot: Bot) -> None:
+    async def api_public_system_modes(request: web.Request) -> web.Response:
+        """Публичный статус блокировки интерфейса, не требующий Telegram initData."""
+        modes = get_system_modes()
+        response = web.json_response({
+            "ok": True,
+            "system_modes": {
+                "maintenance": bool(modes.get("maintenance", False)),
+                "update": bool(modes.get("update", False)),
+            },
+        })
+        # Не позволяем CDN и браузерам кэшировать статус техработ.
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+
     async def api_state(request: web.Request) -> web.Response:
         body = await request.json()
         tg_user = verify_init_data(body.get("initData", ""))
@@ -1761,7 +1777,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
         uid = int(tg_user["id"])
         if not is_event_unlocked_for_user(uid):
-            return web.json_response({"ok": False, "message": "Ивент ещё не стартовал"})
+            return web.json_response({"ok": False, "message": "Ивент ещё не начался или уже завершён"})
 
         conn = sqlite3.connect(DB_PATH)
         if not is_snowflakes_active_in_db(conn):
@@ -1784,9 +1800,32 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.close()
             return web.json_response({"ok": False, "message": f"Нужно {next_stage['points']} снежинок"})
 
-        reward = int(next_stage["reward_stars"])
+        reward = int(next_stage.get("reward_stars", 0))
+        reward_scratches = max(0, int(next_stage.get("reward_scratches", 0) or 0))
+        reward_case_id = str(next_stage.get("reward_case_id", "") or "")
+        reward_case_name = str(next_stage.get("reward_case_name", "") or "")
         new_bal = bal + reward
         new_wag = wag + reward
+
+        # Выдача дополнительных скретч-билетов через существующий бонусный счётчик.
+        if reward_scratches:
+            get_or_create_scratch_ticket(conn, uid, int(time.time()))
+            cur.execute(
+                "UPDATE scratch_tickets SET bonus_tickets = COALESCE(bonus_tickets, 0) + ? WHERE user_id = ?",
+                (reward_scratches, uid),
+            )
+
+        # Бесплатный кейс записывается в существующий инвентарь бесплатных открытий.
+        if reward_case_id:
+            cur.execute(
+                """
+                INSERT INTO user_free_cases (user_id, case_id, count)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id, case_id) DO UPDATE SET count = count + 1
+                """,
+                (uid, reward_case_id),
+            )
+
         cur.execute(
             "UPDATE users SET event_claimed_stage = ?, stars_balance = ?, wager_left = ? WHERE user_id = ?",
             (claimed + 1, new_bal, new_wag, uid),
@@ -1799,6 +1838,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "ok": True,
             "claimed_stage": claimed + 1,
             "reward_stars": reward,
+            "reward_scratches": reward_scratches,
+            "reward_case_id": reward_case_id,
+            "reward_case_name": reward_case_name,
             "stars_balance": balances["stars_balance"],
             "wager_left": balances["wager_left"],
             "withdrawable_stars": balances["withdrawable_stars"],
@@ -2775,6 +2817,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 failed_count += 1
         return web.json_response({"ok": True, "sent": sent_count, "failed": failed_count, "total": len(user_ids)})
 
+    app.router.add_get("/api/system-modes", api_public_system_modes)
     app.router.add_post("/api/state", api_state)
     app.router.add_post("/api/bonus/advent/state", api_bonus_advent_state)
     app.router.add_post("/api/bonus/advent/claim", api_bonus_advent_claim)
