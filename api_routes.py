@@ -3151,7 +3151,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         try:
             cfg = {
                 "enabled": bool(body.get("enabled", True)),
-                "wait_seconds": max(30, min(3600, int(body.get("wait_seconds", 300)))),
+                "wait_seconds": max(1, min(3600, int(body.get("wait_seconds", 300)))),
                 "higher_chance": max(0, min(100, int(body.get("higher_chance", 75)))),
                 "max_multiplier": max(1, min(20, int(body.get("max_multiplier", 3)))),
                 "min_stake": max(1, min(100000, int(body.get("min_stake", 1)))),
