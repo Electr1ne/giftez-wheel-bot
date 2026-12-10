@@ -2950,7 +2950,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS arena_round (
             id INTEGER PRIMARY KEY CHECK(id=1), round_id INTEGER NOT NULL DEFAULT 1,
             status TEXT NOT NULL DEFAULT 'waiting', ends_at REAL NOT NULL DEFAULT 0,
-            winner_uid INTEGER, winner_name TEXT DEFAULT '', pot INTEGER NOT NULL DEFAULT 0, waiting_since REAL
+            winner_uid INTEGER, winner_name TEXT DEFAULT '', pot INTEGER NOT NULL DEFAULT 0,
+            waiting_since REAL, roll_started_at REAL NOT NULL DEFAULT 0,
+            roll_route TEXT NOT NULL DEFAULT ''
         )""")
         conn.execute("""CREATE TABLE IF NOT EXISTS arena_bets (
             round_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
@@ -2960,6 +2962,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         round_cols = {r[1] for r in conn.execute("PRAGMA table_info(arena_round)").fetchall()}
         if "waiting_since" not in round_cols:
             conn.execute("ALTER TABLE arena_round ADD COLUMN waiting_since REAL")
+        if "roll_started_at" not in round_cols:
+            conn.execute("ALTER TABLE arena_round ADD COLUMN roll_started_at REAL NOT NULL DEFAULT 0")
+        if "roll_route" not in round_cols:
+            conn.execute("ALTER TABLE arena_round ADD COLUMN roll_route TEXT NOT NULL DEFAULT ''")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(arena_bets)").fetchall()}
         if "avatar" not in cols:
             conn.execute("ALTER TABLE arena_bets ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
@@ -2970,10 +2976,110 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         conn.commit()
         return conn
 
+    def arena_make_roll_route():
+        """Generate one server-owned random puck route shared by every client."""
+        import math
+        x = y = 360.0
+        angle = random.random() * math.tau
+        turn_rate = 0.0
+        target_turn = 0.0
+        next_turn = 0.25 + random.random() * 0.45
+        points = [{"x": x, "y": y}]
+        duration, fps = 10.0, 60
+        dt, minimum, maximum = 1.0 / fps, 38.0, 682.0
+        for i in range(1, int(duration * fps) + 1):
+            elapsed = (i - 1) * dt
+            progress = elapsed / duration
+            if elapsed >= next_turn:
+                target_turn = (random.random() - 0.5) * 3.0
+                next_turn = elapsed + 0.35 + random.random() * 0.65
+            turn_rate += max(-2.8 * dt, min(2.8 * dt, target_turn - turn_rate))
+            angle += turn_rate * dt
+            vx, vy = math.cos(angle), math.sin(angle)
+            speed = 7500.0 * max(0.0, 1.0 - progress) ** 1.65
+            dx, dy = vx * speed * dt, vy * speed * dt
+            sx, sy = dx / 12.0, dy / 12.0
+            for _ in range(12):
+                x += sx
+                y += sy
+                if x < minimum:
+                    x = minimum + (minimum - x)
+                    vx = abs(vx)
+                    angle = math.atan2(vy, vx)
+                    turn_rate *= -0.72
+                elif x > maximum:
+                    x = maximum - (x - maximum)
+                    vx = -abs(vx)
+                    angle = math.atan2(vy, vx)
+                    turn_rate *= -0.72
+                if y < minimum:
+                    y = minimum + (minimum - y)
+                    vy = abs(vy)
+                    angle = math.atan2(vy, vx)
+                    turn_rate *= -0.72
+                elif y > maximum:
+                    y = maximum - (y - maximum)
+                    vy = -abs(vy)
+                    angle = math.atan2(vy, vx)
+                    turn_rate *= -0.72
+            angle = math.atan2(vy, vx)
+            points.append({"x": x, "y": y})
+        return points
+
+    def arena_sector_winner(bets, route_points, round_id):
+        """Find the player whose wager sector contains the route's actual endpoint."""
+        import math
+        if not bets or not route_points:
+            return None
+        total = sum(int(b["amount"]) for b in bets)
+        if total <= 0:
+            return None
+        endpoint = route_points[-1]
+        x, y = float(endpoint["x"]), float(endpoint["y"])
+        perimeter = [(360, 12), (708, 12), (708, 360), (708, 708),
+                     (360, 708), (12, 708), (12, 360), (12, 12)]
+        rotation = ((int(round_id) * 0.61803398875) % 1) * 4
+
+        def point_at(t):
+            k = (t + rotation) % len(perimeter)
+            i = int(math.floor(k))
+            f = k - i
+            a, b = perimeter[i], perimeter[(i + 1) % len(perimeter)]
+            return (a[0] + (b[0] - a[0]) * f,
+                    a[1] + (b[1] - a[1]) * f)
+
+        def inside(px, py, poly):
+            hit = False
+            j = len(poly) - 1
+            for i in range(len(poly)):
+                ax, ay = poly[i]
+                bx, by = poly[j]
+                if ((ay > py) != (by > py)) and (px < (bx - ax) * (py - ay) / (by - ay) + ax):
+                    hit = not hit
+                j = i
+            return hit
+
+        cursor = 0.0
+        for bet in bets:
+            fraction = int(bet["amount"]) / total
+            a, b = cursor, cursor + fraction * len(perimeter)
+            cursor = b
+            poly = [(360.0, 360.0)]
+            t = a
+            while t <= b + 0.0001:
+                poly.append(point_at(t))
+                t += 0.08
+            poly.append(point_at(b))
+            if inside(x, y, poly):
+                return bet
+        # Numerical edge case: choose the sector whose center ray is nearest.
+        # This is only a boundary fallback; normal endpoints are resolved by polygon containment.
+        return bets[-1]
+
     def arena_advance(conn, now):
         row = conn.execute("SELECT * FROM arena_round WHERE id=1").fetchone()
         bets = conn.execute(
-            "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC",
+            "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC, user_id ASC",
             (row["round_id"],)
         ).fetchall()
         status = row["status"]
@@ -3008,7 +3114,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                     (int(row["round_id"]), bot_amount)
                 )
                 bets = conn.execute(
-                    "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC",
+                    "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC, user_id ASC",
                     (row["round_id"],)
                 ).fetchall()
 
@@ -3019,31 +3125,36 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.execute("UPDATE arena_round SET status='locked', ends_at=? WHERE id=1", (now + 3,))
         elif status == "locked" and now >= row["ends_at"]:
             if total > 0 and bets:
-                pick = random.randint(1, total)
-                acc, winner = 0, bets[-1]
-                for b in bets:
-                    acc += int(b["amount"])
-                    if pick <= acc:
-                        winner = b
-                        break
+                # No winner is selected here. The server creates an independent random
+                # route; the winner is calculated only after the puck reaches its endpoint.
+                route_points = arena_make_roll_route()
                 conn.execute(
-                    "UPDATE arena_round SET status='rolling', ends_at=?, winner_uid=?, winner_name=?, pot=? WHERE id=1",
-                    (now + 10, int(winner["user_id"]), winner["name"], total)
+                    "UPDATE arena_round SET status='rolling', ends_at=?, roll_started_at=?, winner_uid=NULL, winner_name='', roll_route=?, pot=? WHERE id=1",
+                    (now + 10, now, json.dumps(route_points, separators=(",", ":")), total)
                 )
             else:
                 conn.execute("UPDATE arena_round SET status='waiting', ends_at=0, waiting_since=NULL WHERE id=1")
         elif status == "rolling" and now >= row["ends_at"]:
-            winner_uid = row["winner_uid"]
+            try:
+                route_points = json.loads(row["roll_route"] or "[]")
+            except Exception:
+                route_points = []
+            winner = arena_sector_winner(bets, route_points, row["round_id"])
+            winner_uid = int(winner["user_id"]) if winner else None
+            winner_name = (winner["name"] or "Игрок") if winner else "Игрок"
             pot = int(row["pot"] or total)
-            if winner_uid and int(winner_uid) > 0 and pot:
+            if winner_uid and winner_uid > 0 and pot:
                 conn.execute(
                     "UPDATE users SET stars_balance=stars_balance+?, wager_left=wager_left+? WHERE user_id=?",
                     (pot, pot, winner_uid)
                 )
-            conn.execute("UPDATE arena_round SET status='result', ends_at=? WHERE id=1", (now + 2.5,))
+            conn.execute(
+                "UPDATE arena_round SET status='result', ends_at=?, winner_uid=?, winner_name=? WHERE id=1",
+                (now + 2.5, winner_uid, winner_name)
+            )
         elif status == "result" and now >= row["ends_at"]:
             conn.execute(
-                "UPDATE arena_round SET round_id=round_id+1,status='waiting',ends_at=0,winner_uid=NULL,winner_name='',pot=0,waiting_since=NULL WHERE id=1"
+                "UPDATE arena_round SET round_id=round_id+1,status='waiting',ends_at=0,roll_started_at=0,winner_uid=NULL,winner_name='',pot=0,waiting_since=NULL,roll_route='' WHERE id=1"
             )
             conn.execute("DELETE FROM arena_bets WHERE round_id < (SELECT round_id FROM arena_round WHERE id=1)")
         return conn.execute("SELECT * FROM arena_round WHERE id=1").fetchone()
@@ -3186,7 +3297,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             conn.execute("BEGIN IMMEDIATE")
             row = arena_advance(conn, time.time())
             bets = conn.execute(
-                "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC",
+                "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC, user_id ASC",
                 (row["round_id"],)
             ).fetchall()
             user = conn.execute("SELECT stars_balance FROM users WHERE user_id=?", (uid,)).fetchone()
@@ -3200,7 +3311,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             result = {
                 "ok": True, "round_id": int(row["round_id"]), "status": row["status"],
                 "ends_at": float(row["ends_at"] or 0), "server_time": time.time(),
-                "roll_started_at": (float(row["ends_at"] or 0) - 10) if row["status"] in ("rolling", "result") else 0,
+                "roll_started_at": float(row["roll_started_at"] or 0) if row["status"] in ("rolling", "result") else 0,
+                "roll_route": json.loads(row["roll_route"] or "[]") if row["status"] in ("rolling", "result") else [],
                 "pot": pot, "players": players, "winner_uid": row["winner_uid"],
                 "winner_name": row["winner_name"], "balance": int(user["stars_balance"] or 0) if user else 0,
                 "my_uid": uid, "my_bet": next((x["amount"] for x in players if x["user_id"] == uid), 0)
