@@ -2821,14 +2821,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         return web.json_response({"ok": True, "sent": sent_count, "failed": failed_count, "total": len(user_ids)})
 
 
-    ARENA_BOT_DEFAULTS = {
-        "enabled": True,
-        "wait_seconds": 300,
-        "higher_chance": 75,
-        "max_multiplier": 3,
-        "min_stake": 1,
-        "max_stake": 1000,
-    }
+    from arena_bot_logic import ARENA_BOT_DEFAULTS, normalize_arena_bot_settings, arena_bot_calculate_bet
 
     def arena_bot_settings(conn=None):
         own_conn = conn is None
@@ -2836,19 +2829,13 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         try:
             row = db.execute("SELECT value FROM app_settings WHERE key='arena_bot_config'").fetchone()
             saved = json.loads(row[0]) if row and row[0] else {}
-            cfg = {**ARENA_BOT_DEFAULTS, **(saved if isinstance(saved, dict) else {})}
-            cfg["enabled"] = bool(cfg["enabled"])
-            cfg["wait_seconds"] = max(1, min(3600, int(cfg["wait_seconds"])))
-            cfg["higher_chance"] = max(0, min(100, int(cfg["higher_chance"])))
-            cfg["max_multiplier"] = max(1, min(20, int(cfg["max_multiplier"])))
-            cfg["min_stake"] = max(1, min(100000, int(cfg["min_stake"])))
-            cfg["max_stake"] = max(cfg["min_stake"], min(100000, int(cfg["max_stake"])))
-            return cfg
+            return normalize_arena_bot_settings(saved)
         except (ValueError, TypeError, json.JSONDecodeError):
             return dict(ARENA_BOT_DEFAULTS)
         finally:
             if own_conn:
                 db.close()
+
 
     # Telegram profile-photo cache. Only the server knows BOT_TOKEN.
     _telegram_avatar_cache = {}
@@ -3093,30 +3080,17 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 waiting_since = now
                 conn.execute("UPDATE arena_round SET waiting_since=? WHERE id=1", (waiting_since,))
             elif bot_cfg["enabled"] and now - float(waiting_since) >= bot_cfg["wait_seconds"]:
-                player_amount = int(bets[0]["amount"])
-                can_go_lower = player_amount > bot_cfg["min_stake"]
-                higher_low = max(player_amount + 1, bot_cfg["min_stake"])
-                higher_high = min(bot_cfg["max_stake"], player_amount * bot_cfg["max_multiplier"])
-                can_go_higher = higher_low <= higher_high
-                choose_higher = random.randint(1, 100) <= bot_cfg["higher_chance"]
-                if (choose_higher and can_go_higher) or (not can_go_lower and can_go_higher):
-                    bot_amount = random.randint(higher_low, higher_high)
-                elif can_go_lower:
-                    lower_low = bot_cfg["min_stake"]
-                    lower_high = min(bot_cfg["max_stake"], player_amount - 1)
-                    bot_amount = random.randint(lower_low, lower_high)
-                else:
-                    # If configured limits make both directions impossible, keep a valid virtual stake.
-                    bot_amount = max(1, min(bot_cfg["max_stake"], player_amount))
-                bot_amount = max(1, min(bot_cfg["max_stake"], int(bot_amount)))
-                conn.execute(
-                    "INSERT OR IGNORE INTO arena_bets(round_id,user_id,name,avatar,amount) VALUES(?, -1, 'GiftezUP', '', ?)",
-                    (int(row["round_id"]), bot_amount)
-                )
-                bets = conn.execute(
-                    "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC, user_id ASC",
-                    (row["round_id"],)
-                ).fetchall()
+                player_amount = max(1, int(bets[0]["amount"]))
+                bot_amount = arena_bot_calculate_bet(player_amount, bot_cfg)
+                if bot_amount > 0:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO arena_bets(round_id,user_id,name,avatar,amount) VALUES(?, -1, 'GiftezUP', '', ?)",
+                        (int(row["round_id"]), bot_amount)
+                    )
+                    bets = conn.execute(
+                        "SELECT user_id,name,avatar,amount FROM arena_bets WHERE round_id=? ORDER BY amount DESC, user_id ASC",
+                        (int(row["round_id"]),)
+                    ).fetchall()
 
         total = sum(int(b["amount"]) for b in bets)
         if status == "waiting" and len(bets) >= 2:
@@ -3263,12 +3237,17 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             cfg = {
                 "enabled": bool(body.get("enabled", True)),
                 "wait_seconds": max(1, min(3600, int(body.get("wait_seconds", 300)))),
-                "higher_chance": max(0, min(100, int(body.get("higher_chance", 75)))),
-                "max_multiplier": max(1, min(20, int(body.get("max_multiplier", 3)))),
-                "min_stake": max(1, min(100000, int(body.get("min_stake", 1)))),
-                "max_stake": max(1, min(100000, int(body.get("max_stake", 1000)))),
+                "upgrade_chance": max(0, min(100, int(body.get("upgrade_chance", 0)))),
+                "max_multiplier": max(1.0, min(100.0, float(body.get("max_multiplier", 2)))),
+                "min_bet": max(1, min(100000000, int(body.get("min_bet", 1)))),
+                "max_bet": max(1, min(100000000, int(body.get("max_bet", 100000)))),
+                "min_percent": max(1, min(1000, int(body.get("min_percent", 60)))),
+                "max_percent": max(1, min(1000, int(body.get("max_percent", 150)))),
             }
-            cfg["max_stake"] = max(cfg["min_stake"], cfg["max_stake"])
+            if cfg["min_percent"] > cfg["max_percent"]:
+                return web.json_response({"ok": False, "message": "Минимальный процент не может быть больше максимального"}, status=400)
+            if cfg["min_bet"] > cfg["max_bet"]:
+                return web.json_response({"ok": False, "message": "Минимальная ставка бота не может быть больше максимальной"}, status=400)
         except (TypeError, ValueError):
             return web.json_response({"ok": False, "message": "Проверь числовые настройки бота"}, status=400)
         conn = sqlite3.connect(DB_PATH, timeout=10)
