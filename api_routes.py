@@ -2838,7 +2838,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             saved = json.loads(row[0]) if row and row[0] else {}
             cfg = {**ARENA_BOT_DEFAULTS, **(saved if isinstance(saved, dict) else {})}
             cfg["enabled"] = bool(cfg["enabled"])
-            cfg["wait_seconds"] = max(30, min(3600, int(cfg["wait_seconds"])))
+            cfg["wait_seconds"] = max(1, min(3600, int(cfg["wait_seconds"])))
             cfg["higher_chance"] = max(0, min(100, int(cfg["higher_chance"])))
             cfg["max_multiplier"] = max(1, min(20, int(cfg["max_multiplier"])))
             cfg["min_stake"] = max(1, min(100000, int(cfg["min_stake"])))
