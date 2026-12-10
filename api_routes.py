@@ -3200,6 +3200,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             result = {
                 "ok": True, "round_id": int(row["round_id"]), "status": row["status"],
                 "ends_at": float(row["ends_at"] or 0), "server_time": time.time(),
+                "roll_started_at": (float(row["ends_at"] or 0) - 10) if row["status"] in ("rolling", "result") else 0,
                 "pot": pot, "players": players, "winner_uid": row["winner_uid"],
                 "winner_name": row["winner_name"], "balance": int(user["stars_balance"] or 0) if user else 0,
                 "my_uid": uid, "my_bet": next((x["amount"] for x in players if x["user_id"] == uid), 0)
