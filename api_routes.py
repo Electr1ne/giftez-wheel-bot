@@ -3140,9 +3140,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             cfg = json.loads(row[0]) if row and row[0] else {}
         finally:
             conn.close()
-        # First launch is intentionally hidden until an administrator publishes it.
+        # Арена выпущена публично по умолчанию.
         return {
-            "visible": bool(cfg.get("visible", False)),
+            "visible": True,
             "permanent": bool(cfg.get("permanent", False)),
             "publish_button_hidden": bool(cfg.get("publish_button_hidden", False)),
             "admin_visible": bool(cfg.get("admin_visible", False)),
@@ -3159,7 +3159,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             except Exception:
                 body = {}
             is_admin = bool(check_admin(body))
-        visible = ((cfg["admin_visible"] or cfg["visible"]) and not cfg["admin_hidden"]) if is_admin else cfg["visible"]
+        visible = True
         return web.json_response({"ok": True, "visible": visible, "public_visible": cfg["visible"],
                                   "admin_visible": cfg["admin_visible"], "permanent": cfg["permanent"]},
                                  headers={"Cache-Control":"no-store, no-cache, must-revalidate, max-age=0"})
