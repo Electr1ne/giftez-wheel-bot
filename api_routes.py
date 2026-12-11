@@ -417,7 +417,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         freebets = get_user_freebets(uid, include_used=False)
         conn.close()
 
-        return web.json_response({
+        response = web.json_response({
             "ok": True,
             "is_subscribed": sub_ok,
             "required_channels": REQUIRED_CHANNELS,
@@ -445,6 +445,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "upgrade_targets": list(GIFTS_CATALOG.values()),
             "withdraw_packs": WITHDRAW_PACKS,
         })
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
 
     # ======================== АДВЕНТ-КАЛЕНДАРЬ (7–31 ДЕКАБРЯ) ========================
     async def api_bonus_advent_state(request: web.Request) -> web.Response:
