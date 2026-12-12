@@ -3494,6 +3494,46 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
     app.router.add_get("/api/avatar/{user_id}", api_telegram_avatar)
     app.router.add_post("/api/arena/state", api_arena_state)
     app.router.add_post("/api/arena/bet", api_arena_bet)
+    # Ошибки из приложения (фронтенд) отправляются в личные сообщения администраторам.
+    _client_err_state = {"last": 0.0, "hour_start": 0.0, "hour_count": 0}
+
+    async def api_client_error(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False}, status=400)
+        now = time.time()
+        st = _client_err_state
+        if now - st["last"] < 20:
+            return web.json_response({"ok": True, "skipped": "rate"})
+        if now - st["hour_start"] > 3600:
+            st["hour_start"], st["hour_count"] = now, 0
+        if st["hour_count"] >= 30:
+            return web.json_response({"ok": True, "skipped": "hour_limit"})
+        st["last"] = now
+        st["hour_count"] += 1
+
+        who = "неизвестно (initData пустой: открыто не из Telegram)"
+        tg_user = verify_init_data(str(body.get("initData", "") or ""))
+        if tg_user:
+            who = f"id {tg_user.get('id')} @{tg_user.get('username') or '-'} {tg_user.get('first_name') or ''}".strip()
+        text = (
+            "⚠️ Ошибка в приложении GiftezUp\n"
+            f"Пользователь: {who}\n"
+            f"Страница: {str(body.get('page', ''))[:200]}\n"
+            f"Сообщение: {str(body.get('message', ''))[:1000]}\n"
+            f"Браузер: {str(body.get('ua', ''))[:300]}"
+        )[:3800]
+        sent = 0
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(admin_id, text, disable_web_page_preview=True)
+                sent += 1
+            except Exception as exc:
+                print(f"[client_error] не удалось отправить админу {admin_id}: {exc}", flush=True)
+        return web.json_response({"ok": True, "sent": sent})
+
+    app.router.add_post("/api/client_error", api_client_error)
     app.router.add_post("/api/state", api_state)
     app.router.add_post("/api/bonus/advent/state", api_bonus_advent_state)
     app.router.add_post("/api/bonus/advent/claim", api_bonus_advent_claim)
