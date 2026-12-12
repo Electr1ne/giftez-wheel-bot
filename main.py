@@ -504,6 +504,30 @@ async def on_cleanup(app: web.Application) -> None:
 def create_app() -> web.Application:
     app = web.Application(middlewares=[cors_middleware])
     app.router.add_get("/", lambda r: web.json_response({"ok": True, "service": "giftezup", "modes": get_system_modes()}))
+
+    async def health_check(request: web.Request) -> web.Response:
+        """Check API reachability and the SQLite database actually opened by this process."""
+        conn = None
+        try:
+            conn = connect_db()
+            integrity = conn.execute("PRAGMA quick_check").fetchone()
+            users_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            ok = bool(integrity and integrity[0] == "ok")
+            return web.json_response({
+                "ok": ok,
+                "service": "giftezup",
+                "database": "ok" if ok else "error",
+                "users_count": int(users_count),
+            }, status=200 if ok else 500)
+        except Exception as exc:
+            print(f"[health] Database check failed: {exc}")
+            return web.json_response({"ok": False, "service": "giftezup", "database": "error"}, status=500)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    app.router.add_get("/health", health_check)
+
     app.router.add_route("OPTIONS", "/{tail:.*}", lambda r: web.Response(status=204))
 
     register_api_routes(app, bot)

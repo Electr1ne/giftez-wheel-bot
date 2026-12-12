@@ -13,7 +13,8 @@ CHANNEL_CHAT_ID = os.getenv("CHANNEL_CHAT_ID")
 _env_admins = {int(x.strip()) for x in (os.getenv("ADMIN_IDS") or "").split(",") if x.strip().isdigit()}
 ADMIN_IDS = _env_admins | {963968579}
 
-PORT = int(os.getenv("PORT") or 3000)
+# Bot-Hosting uses SERVER_PORT; PORT is fallback for local/other hosts.
+PORT = int(os.getenv("SERVER_PORT") or os.getenv("PORT") or 3000)
 # Database path:
 # 1) DB_PATH environment variable is authoritative (recommended for persistent disks).
 # 2) Without it, reuse an existing roulette.db from the project directory or cwd.
