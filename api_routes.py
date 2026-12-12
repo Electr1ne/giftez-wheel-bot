@@ -3115,53 +3115,71 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         return conn
 
     def arena_make_roll_route():
-        """Generate one server-owned random puck route shared by every client."""
+        """Server-owned puck route shared by every client.
+
+        Плавная траектория: поворот меняется постепенно (без рывков при отражении от стенок),
+        в начале шайба плавно разгоняется, в конце плавно тормозит до полной остановки.
+        Каждый раунд получает свою скорость, частоту и направление изгибов.
+        """
         import math
-        x = y = 360.0
-        angle = random.random() * math.tau
-        turn_rate = 0.0
-        target_turn = 0.0
-        next_turn = 0.25 + random.random() * 0.45
-        points = [{"x": x, "y": y}]
+
+        def smooth(u):
+            u = max(0.0, min(1.0, u))
+            return u * u * (3.0 - 2.0 * u)
+
         duration, fps = 10.0, 60
-        dt, minimum, maximum = 1.0 / fps, 38.0, 682.0
-        for i in range(1, int(duration * fps) + 1):
-            elapsed = (i - 1) * dt
-            progress = elapsed / duration
-            if elapsed >= next_turn:
-                target_turn = (random.random() - 0.5) * 3.0
-                next_turn = elapsed + 0.35 + random.random() * 0.65
-            turn_rate += max(-2.8 * dt, min(2.8 * dt, target_turn - turn_rate))
-            angle += turn_rate * dt
-            vx, vy = math.cos(angle), math.sin(angle)
-            speed = 7500.0 * max(0.0, 1.0 - progress) ** 1.65
-            dx, dy = vx * speed * dt, vy * speed * dt
-            sx, sy = dx / 12.0, dy / 12.0
-            for _ in range(12):
-                x += sx
-                y += sy
+        steps = int(duration * fps)
+        dt = 1.0 / fps
+        minimum, maximum = 38.0, 682.0
+        tau = math.tau
+
+        x = y = 360.0
+        heading = random.random() * tau
+        omega = 0.0
+        omega_target = 0.0
+        next_change = 0.0
+        base_speed = random.uniform(430.0, 640.0)
+        wobble_freq = random.uniform(1.6, 2.8)
+        wobble_phase = random.random() * tau
+        wobble_amp = random.uniform(0.08, 0.16)
+        points = [{"x": x, "y": y}]
+
+        for i in range(1, steps + 1):
+            t = (i - 1) * dt
+            p = t / duration
+            if t >= next_change:
+                if random.random() < 0.8:
+                    omega_target = random.uniform(-1.5, 1.5)
+                else:
+                    omega_target = random.uniform(-0.35, 0.35)
+                next_change = t + random.uniform(0.9, 2.2)
+            # Угловая скорость плавно догоняет цель, поэтому поворот без резких движений.
+            omega += max(-1.1 * dt, min(1.1 * dt, omega_target - omega))
+            heading += omega * dt
+
+            ramp = smooth(t / 0.8)
+            brake = (1.0 - p) ** 2
+            wobble = 1.0 + wobble_amp * math.sin(t * wobble_freq + wobble_phase)
+            speed = base_speed * ramp * brake * wobble
+
+            # Два подшага на кадр, отражения обрабатываются без изменения угловой скорости.
+            for _ in range(2):
+                x += math.cos(heading) * speed * dt / 2.0
+                y += math.sin(heading) * speed * dt / 2.0
                 if x < minimum:
-                    x = minimum + (minimum - x)
-                    vx = abs(vx)
-                    angle = math.atan2(vy, vx)
-                    turn_rate *= -0.72
+                    x = 2 * minimum - x
+                    heading = math.pi - heading
                 elif x > maximum:
-                    x = maximum - (x - maximum)
-                    vx = -abs(vx)
-                    angle = math.atan2(vy, vx)
-                    turn_rate *= -0.72
+                    x = 2 * maximum - x
+                    heading = math.pi - heading
                 if y < minimum:
-                    y = minimum + (minimum - y)
-                    vy = abs(vy)
-                    angle = math.atan2(vy, vx)
-                    turn_rate *= -0.72
+                    y = 2 * minimum - y
+                    heading = -heading
                 elif y > maximum:
-                    y = maximum - (y - maximum)
-                    vy = -abs(vy)
-                    angle = math.atan2(vy, vx)
-                    turn_rate *= -0.72
-            angle = math.atan2(vy, vx)
-            points.append({"x": x, "y": y})
+                    y = 2 * maximum - y
+                    heading = -heading
+            heading %= tau
+            points.append({"x": round(x, 3), "y": round(y, 3)})
         return points
 
     def arena_sector_winner(bets, route_points, round_id):
