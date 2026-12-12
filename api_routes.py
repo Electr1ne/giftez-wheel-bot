@@ -176,6 +176,23 @@ def _user_deposited_on_msk_day(conn: sqlite3.Connection, user_id: int, iso_date:
 
 def _ensure_advent_admin_unlocks(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS advent_admin_unlocks (user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)")
+    conn.execute("CREATE TABLE IF NOT EXISTS advent_admin_flags (user_id INTEGER PRIMARY KEY, no_deposit INTEGER NOT NULL DEFAULT 0)")
+
+
+def _advent_admin_flags(conn: sqlite3.Connection, user_id: int) -> tuple[bool, bool]:
+    """Возвращает (открыты ли все дни: прошедшие и будущие, без пополнения в днях с депозитом)."""
+    _ensure_advent_admin_unlocks(conn)
+    is_admin = int(user_id) in ADMIN_IDS
+    if not is_admin:
+        return False, False
+    cur = conn.cursor()
+    cur.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (int(user_id),))
+    row = cur.fetchone()
+    open_all = bool(row and int(row[0] or 0) == 1)
+    cur.execute("SELECT no_deposit FROM advent_admin_flags WHERE user_id = ?", (int(user_id),))
+    row2 = cur.fetchone()
+    no_deposit = bool(row2 and int(row2[0] or 0) == 1)
+    return open_all, no_deposit
 
 
 def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | None = None) -> dict:
@@ -185,10 +202,8 @@ def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | N
     cur = conn.cursor()
     cur.execute("SELECT day_num, claimed_at FROM advent_claims WHERE user_id = ?", (int(user_id),))
     claimed_map = {int(r[0]): int(r[1] or 0) for r in cur.fetchall()}
-    _ensure_advent_admin_unlocks(conn)
-    cur.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (int(user_id),))
-    unlock_row = cur.fetchone()
-    unlock_future = bool(unlock_row and int(unlock_row[0] or 0) == 1)
+    is_admin = int(user_id) in ADMIN_IDS
+    unlock_future, admin_no_deposit = _advent_admin_flags(conn, user_id)
 
     days_out: list[dict] = []
     for item in ADVENT_SCHEDULE:
@@ -199,15 +214,20 @@ def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | N
         is_today = d_iso == today_iso
         is_past = d_iso < today_iso
         is_future = d_iso > today_iso
+        # Администратор может забрать пропущенный день и не пополнять баланс в днях с депозитом.
+        admin_missed = bool(unlock_future and is_past and not is_claimed)
+        admin_bypass_deposit = bool(admin_no_deposit and min_dep > 0)
 
         if is_claimed:
             state_code = "claimed"
-        elif is_today or (unlock_future and is_future):
+        elif is_today or (unlock_future and is_future) or admin_missed:
             state_code = "available"
         elif is_past:
             state_code = "missed"
         else:
             state_code = "locked"
+
+        deposit_met = True if admin_no_deposit else _user_deposited_on_msk_day(conn, user_id, d_iso, min_dep)
 
         days_out.append({
             **item,
@@ -217,13 +237,17 @@ def build_advent_payload(conn: sqlite3.Connection, user_id: int, now_ts: int | N
             "is_future": is_future,
             "claimed": is_claimed,
             "claimed_at": claimed_map.get(d_num, 0),
-            "deposit_met": _user_deposited_on_msk_day(conn, user_id, d_iso, min_dep),
+            "deposit_met": deposit_met,
             "admin_unlocked": bool(unlock_future and is_future),
+            "admin_missed": admin_missed,
+            "admin_bypass_deposit": admin_bypass_deposit,
         })
 
     return {
+        "is_admin": is_admin,
         "today_msk": today_iso,
         "admin_unlock_future_days": unlock_future,
+        "admin_no_deposit": admin_no_deposit,
         "required_channels": REQUIRED_CHANNELS,
         "days": days_out,
         "freebets": get_user_freebets(user_id, include_used=False),
@@ -508,16 +532,11 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not day_cfg:
             return web.json_response({"ok": False, "message": "День календаря не найден"})
 
-        # Будущие дни может открывать только сам администратор и только для своего аккаунта.
+        # Прошедшие и будущие дни может открывать только администратор, и только при включённом переключателе.
         conn = connect_db()
-        cur_check = conn.cursor()
-        _ensure_advent_admin_unlocks(conn)
-        is_admin = int(uid) in ADMIN_IDS
-        cur_check.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (uid,))
-        unlock_row = cur_check.fetchone()
-        unlock_future = bool(is_admin and unlock_row and int(unlock_row[0] or 0) == 1)
+        unlock_future, admin_no_deposit = _advent_admin_flags(conn, uid)
         day_iso = str(day_cfg["iso_date"])
-        if day_iso != today_iso and not (unlock_future and day_iso > today_iso):
+        if day_iso != today_iso and not unlock_future:
             conn.close()
             return web.json_response({
                 "ok": False,
@@ -537,7 +556,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 return web.json_response({"ok": False, "message": "Награда за этот день уже получена"})
 
             min_dep = int(day_cfg.get("min_deposit", 0) or 0)
-            if min_dep > 0 and day_iso == today_iso and not _user_deposited_on_msk_day(conn, uid, today_iso, min_dep):
+            if min_dep > 0 and day_iso == today_iso and not admin_no_deposit and not _user_deposited_on_msk_day(conn, uid, today_iso, min_dep):
                 if conn.in_transaction:
                     cur.execute("ROLLBACK")
                 conn.close()
@@ -2655,11 +2674,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         _ensure_advent_admin_unlocks(conn)
 
         if action == "status":
-            cur.execute("SELECT enabled FROM advent_admin_unlocks WHERE user_id = ?", (admin_id,))
-            row = cur.fetchone()
-            enabled = bool(row and int(row[0] or 0) == 1)
+            open_all, no_deposit = _advent_admin_flags(conn, admin_id)
             conn.close()
-            return web.json_response({"ok": True, "enabled": enabled})
+            return web.json_response({"ok": True, "enabled": open_all, "no_deposit": no_deposit})
 
         if action == "toggle_future":
             enabled = bool(body.get("enabled"))
@@ -2672,7 +2689,18 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({
                 "ok": True,
                 "enabled": enabled,
-                "message": "Будущие дни открыты только в твоём админском аккаунте" if enabled else "Будущие дни закрыты в твоём админском аккаунте",
+                "message": "Прошедшие и будущие дни открыты только в твоём админском аккаунте" if enabled else "Прошедшие и будущие дни закрыты в твоём админском аккаунте",
+            })
+
+        if action == "toggle_no_deposit":
+            enabled = bool(body.get("enabled"))
+            cur.execute("INSERT OR REPLACE INTO advent_admin_flags (user_id, no_deposit) VALUES (?, ?)", (admin_id, 1 if enabled else 0))
+            conn.commit()
+            conn.close()
+            return web.json_response({
+                "ok": True,
+                "no_deposit": enabled,
+                "message": "Дни с депозитом открыты без пополнения (только в твоём аккаунте)" if enabled else "Требование пополнения в днях с депозитом включено",
             })
 
         if action == "reset_self":
