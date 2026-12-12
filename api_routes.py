@@ -3138,10 +3138,10 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         omega = 0.0
         omega_target = 0.0
         next_change = 0.0
-        base_speed = random.uniform(430.0, 640.0)
+        base_speed = random.uniform(1000.0, 1300.0)
         wobble_freq = random.uniform(1.6, 2.8)
         wobble_phase = random.random() * tau
-        wobble_amp = random.uniform(0.08, 0.16)
+        wobble_amp = random.uniform(0.05, 0.10)
         points = [{"x": x, "y": y}]
 
         for i in range(1, steps + 1):
@@ -3157,7 +3157,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             omega += max(-1.1 * dt, min(1.1 * dt, omega_target - omega))
             heading += omega * dt
 
-            ramp = smooth(t / 0.8)
+            ramp = smooth(t / 0.2)
             brake = (1.0 - p) ** 2
             wobble = 1.0 + wobble_amp * math.sin(t * wobble_freq + wobble_phase)
             speed = base_speed * ramp * brake * wobble
