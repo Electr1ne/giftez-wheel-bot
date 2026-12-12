@@ -359,6 +359,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
 
         uid = int(tg_user["id"])
+        print(f"[open] Открыто приложение: id {uid} @{tg_user.get('username') or '-'} {tg_user.get('first_name') or ''}".rstrip(), flush=True)
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
         sub_ok = await is_channel_subscribed(bot, uid, force_refresh=False)
         modes = get_system_modes()
