@@ -2,6 +2,7 @@ import asyncio
 import html
 import sqlite3
 import time
+import os
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -17,6 +18,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 from aiohttp import web
+from aiogram.utils.backoff import BackoffConfig
 
 from api_routes import (
     format_idea_eta_human,
@@ -35,6 +37,7 @@ from config import (
 )
 from db import (
     ensure_user,
+    connect_db,
     get_idea_by_id,
     get_system_modes,
     init_db,
@@ -48,6 +51,41 @@ from game_logic import scratch_grant_extra_attempt_in_db
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+_polling_lock_file = None
+_polling_lock_handle = None
+
+
+def acquire_polling_lock() -> bool:
+    """Only one long-polling process may use this bot token on a shared disk."""
+    global _polling_lock_file, _polling_lock_handle
+    try:
+        import fcntl  # Linux deployment
+        _polling_lock_file = f"{DB_PATH}.polling.lock"
+        _polling_lock_handle = open(_polling_lock_file, "a+")
+        fcntl.flock(_polling_lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _polling_lock_handle.write(str(os.getpid()))
+        _polling_lock_handle.flush()
+        return True
+    except (ImportError, OSError):
+        if _polling_lock_handle:
+            try:
+                _polling_lock_handle.close()
+            except Exception:
+                pass
+        _polling_lock_handle = None
+        return False
+
+
+def release_polling_lock() -> None:
+    global _polling_lock_handle
+    if _polling_lock_handle:
+        try:
+            import fcntl
+            fcntl.flock(_polling_lock_handle.fileno(), fcntl.LOCK_UN)
+            _polling_lock_handle.close()
+        except Exception:
+            pass
+        _polling_lock_handle = None
 
 
 class IdeaModerationStates(StatesGroup):
@@ -81,7 +119,7 @@ async def reminder_worker() -> None:
     while True:
         try:
             now = int(time.time())
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             cur = conn.cursor()
             cur.execute(
                 """
@@ -107,7 +145,7 @@ async def reminder_worker() -> None:
                         text="Ежедневный бесплатный кейс в GiftezUp снова доступен!",
                         reply_markup=kb,
                     )
-                    c2 = sqlite3.connect(DB_PATH)
+                    c2 = connect_db()
                     c2.execute("UPDATE users SET reminded_24h = 1 WHERE user_id = ?", (uid,))
                     c2.commit()
                     c2.close()
@@ -184,7 +222,7 @@ async def cmd_admin(message: Message) -> None:
         reply_markup=build_admin_kb(modes),
     )
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         "SELECT id, user_id, username, cost_stars, payout_stars, breakdown FROM withdraw_requests WHERE status = 'processing' ORDER BY created_at DESC LIMIT 20"
@@ -355,7 +393,7 @@ async def on_successful_payment(message: Message) -> None:
             promo_code = parts[4] if len(parts) > 4 else ""
             promo_pct = int(parts[5] or 0) if len(parts) > 5 else 0
             bonus_added = 0
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             cur = conn.cursor()
             if promo_code and promo_pct > 0:
                 pending = cur.execute(
@@ -396,7 +434,7 @@ async def on_successful_payment(message: Message) -> None:
     elif len(parts) >= 3 and parts[0] == "scratch_extra":
         try:
             uid = int(parts[1])
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             scratch_grant_extra_attempt_in_db(conn, uid)
             conn.commit()
             conn.close()
@@ -431,15 +469,26 @@ async def on_admin_done_claim(callback: CallbackQuery) -> None:
 
 async def on_startup(app: web.Application) -> None:
     init_db()
-    await bot.delete_webhook(drop_pending_updates=False)
-    app["bot_task"] = asyncio.create_task(
-        dp.start_polling(
-            bot,
-            polling_timeout=5,
-            request_timeout=15,
-            handle_signals=False,
+    # Do not let a second worker repeatedly call getUpdates with the same token.
+    if acquire_polling_lock():
+        await bot.delete_webhook(drop_pending_updates=False)
+        app["bot_task"] = asyncio.create_task(
+            dp.start_polling(
+                bot,
+                polling_timeout=20,
+                request_timeout=35,
+                handle_signals=False,
+                backoff_config=BackoffConfig(
+                    min_delay=5.0,
+                    max_delay=60.0,
+                    factor=1.5,
+                    jitter=0.2,
+                ),
+            )
         )
-    )
+    else:
+        app["bot_task"] = None
+        print("Telegram polling is already running on this shared database volume; this instance will serve the web API only.")
     app["rem_task"] = asyncio.create_task(reminder_worker())
 
 
@@ -448,6 +497,7 @@ async def on_cleanup(app: web.Application) -> None:
         t = app.get(name)
         if t:
             t.cancel()
+    release_polling_lock()
     await bot.session.close()
 
 

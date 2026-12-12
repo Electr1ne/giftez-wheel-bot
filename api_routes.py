@@ -33,6 +33,7 @@ from config import (
     WITHDRAW_PACKS,
 )
 from db import (
+    connect_db,
     ADVENT_SCHEDULE,
     EASTER_2021_BADGE_ID,
     EASTER_2021_DEADLINE_TS,
@@ -60,6 +61,8 @@ from db import (
     review_user_idea,
     revoke_user_badge,
     set_popit_preview,
+    set_dice_preview,
+    is_dice_unlocked_for_user,
     set_system_mode,
     set_ui_version,
     verify_init_data,
@@ -113,7 +116,7 @@ def _channel_targets() -> list[str]:
 async def is_channel_subscribed(bot: Bot, user_id: int, force_refresh: bool = False) -> bool:
     now = int(time.time())
     if not force_refresh:
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT sub_cached, sub_checked_at FROM users WHERE user_id = ?", (user_id,))
         row = cur.fetchone()
@@ -136,7 +139,7 @@ async def is_channel_subscribed(bot: Bot, user_id: int, force_refresh: bool = Fa
             all_ok = False
             break
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     conn.execute(
         "UPDATE users SET sub_cached = ?, sub_checked_at = ? WHERE user_id = ?",
         (1 if all_ok else 0, now, user_id),
@@ -358,10 +361,11 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         modes = get_system_modes()
         ui_version = resolve_user_ui_version(uid, modes)
         preview_unlocked = is_preview_unlocked_for_user(uid, modes)
+        dice_unlocked = is_dice_unlocked_for_user(uid, modes)
         badges = get_user_badges(uid)
         now = int(time.time())
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute(
             "SELECT last_free_spin, stars_balance, wager_left, total_spins, event_points, event_claimed_stage FROM users WHERE user_id = ?",
@@ -425,6 +429,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "system_modes": modes,
             "ui_version": ui_version,
             "preview_unlocked": preview_unlocked,
+            "dice_unlocked": dice_unlocked,
             "badges": badges,
             "easter_2021_deadline_ts": EASTER_2021_DEADLINE_TS,
             "event_start_ts": EVENT_START_TS,
@@ -459,7 +464,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         payload = build_advent_payload(conn, uid)
         cur = conn.cursor()
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
@@ -501,7 +506,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "День календаря не найден"})
 
         # Будущие дни может открывать только сам администратор и только для своего аккаунта.
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur_check = conn.cursor()
         _ensure_advent_admin_unlocks(conn)
         is_admin = int(uid) in ADMIN_IDS
@@ -684,7 +689,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         target_uname = str(body.get("username", "")).lstrip("@").strip().lower()
         target_uid = admin_uid
         if target_uname:
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             cur = conn.cursor()
             cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
             row = cur.fetchone()
@@ -714,7 +719,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if action not in ("grant", "revoke"):
             return web.json_response({"ok": False, "message": "Неверное действие"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
         row = cur.fetchone()
@@ -756,6 +761,81 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             "message": f"Значок «Архив #2021» забран у @{target_uname}",
         })
 
+    # ======================== БЫСТРАЯ ИГРА DICE ========================
+    async def api_dice_state(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        modes = get_system_modes()
+        if not is_dice_unlocked_for_user(uid, modes):
+            return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+        conn = connect_db()
+        row = conn.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,)).fetchone() or (0, 0)
+        conn.close()
+        balances = compute_user_balances(int(row[0]), int(row[1]))
+        return web.json_response({"ok": True, "stars_balance": balances["stars_balance"], "wager_left": balances["wager_left"], "withdrawable_stars": balances["withdrawable_stars"]})
+
+    async def api_dice_play(request: web.Request) -> web.Response:
+        body = await request.json()
+        tg_user = verify_init_data(body.get("initData", ""))
+        if not tg_user:
+            return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
+        uid = int(tg_user["id"])
+        if not is_dice_unlocked_for_user(uid):
+            return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
+        try:
+            threshold = int(body.get("threshold", 50))
+            bet = int(body.get("bet_stars", 1))
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "message": "Некорректные параметры"}, status=400)
+        if not 1 <= threshold <= 100 or not 1 <= bet <= 100000:
+            return web.json_response({"ok": False, "message": "Число должно быть от 1 до 100, ставка — от 1 до 100 000 ★"}, status=400)
+        ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
+        conn = connect_db()
+        conn.isolation_level = None
+        cur = conn.cursor()
+        try:
+            cur.execute("BEGIN IMMEDIATE")
+            row = cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,)).fetchone() or (0, 0)
+            balance, wager_left = int(row[0]), int(row[1])
+            if balance < bet:
+                cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({"ok": False, "message": "Недостаточно звёзд на балансе"}, status=400)
+            roll = random.randint(1, 100)
+            chance = 101 - threshold
+            multiplier = 100.0 / chance
+            won = roll >= threshold
+            payout = int(round(bet * multiplier)) if won else 0
+            new_balance = balance - bet + payout
+            new_wager = max(0, wager_left - bet)
+            cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_balance, new_wager, uid))
+            add_event_points_from_stars(conn, uid, bet)
+            cur.execute("COMMIT")
+        except Exception as exc:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
+            conn.close()
+            return web.json_response({"ok": False, "message": "Не удалось провести бросок"}, status=500)
+        conn.close()
+        balances = compute_user_balances(new_balance, new_wager)
+        return web.json_response({"ok": True, "won": won, "roll": roll, "threshold": threshold, "chance": chance, "multiplier": round(multiplier, 2), "bet_stars": bet, "payout": payout, "net": payout - bet, "stars_balance": balances["stars_balance"], "wager_left": balances["wager_left"], "withdrawable_stars": balances["withdrawable_stars"]})
+
+    async def api_admin_dice_preview(request: web.Request) -> web.Response:
+        body = await request.json()
+        uid = check_admin(body)
+        if not uid:
+            return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
+        scope = str(body.get("scope", "")).strip()
+        try:
+            modes = set_dice_preview(scope, bool(body.get("enabled", False)))
+        except ValueError:
+            return web.json_response({"ok": False, "message": "Неверные параметры"}, status=400)
+        return web.json_response({"ok": True, "system_modes": modes, "message": f"Превью Dice ({'для админа' if scope == 'admin' else 'для всех'}): {'ВКЛ' if body.get('enabled') else 'ВЫКЛ'}"})
+
     # ======================== СОЛО-РЕЖИМ «ПОП-ИТ» ========================
     async def api_popit_state(request: web.Request) -> web.Response:
         body = await request.json()
@@ -767,7 +847,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
 
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         game = get_popit_state_in_db(conn, uid)
         cur = conn.cursor()
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
@@ -797,7 +877,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         bombs_count = int(body.get("bombs_count", 3) or 3)
         bet_stars = int(body.get("bet_stars", 1) or 1)
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -834,7 +914,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
 
         cell_index = int(body.get("cell_index", -1))
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -870,7 +950,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not is_preview_unlocked_for_user(uid):
             return web.json_response({"ok": False, "message": "Режим недоступен"}, status=403)
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -919,6 +999,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         except ValueError:
             return web.json_response({"ok": False, "message": "Неверные параметры превью"}, status=400)
 
+
     async def api_check_sub(request: web.Request) -> web.Response:
         body = await request.json()
         tg_user = verify_init_data(body.get("initData", ""))
@@ -943,7 +1024,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if stars < 1 or stars > 10000:
             return web.json_response({"ok": False, "message": "Укажи сумму от 1 до 10 000 ★"})
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         promo_row = conn.execute(
             "SELECT code, bonus_pct, max_bonus_stars, min_deposit_stars FROM user_pending_deposit_promo WHERE user_id = ?",
             (uid,),
@@ -954,7 +1035,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         promo_cap = int(promo_row[2] or 0) if promo_row else 0
         promo_min = int(promo_row[3] or 0) if promo_row else 0
         if promo_code and promo_min > 0 and stars < promo_min:
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             pending_pct_row = conn.execute("SELECT bonus_pct FROM user_pending_deposit_promo WHERE user_id = ?", (uid,)).fetchone()
             conn.close()
             pct = int(pending_pct_row[0] or 0) if pending_pct_row else promo_pct
@@ -983,7 +1064,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         ticket = get_or_create_scratch_ticket(conn, uid)
         cur = conn.cursor()
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
@@ -1006,7 +1087,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
         uid = int(tg_user["id"])
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         ok, msg, ticket = scratch_use_bonus_ticket_in_db(conn, uid)
         conn.close()
         return web.json_response({"ok": ok, "message": msg, "ticket": ticket})
@@ -1018,7 +1099,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
         uid = int(tg_user["id"])
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         ok, msg, ticket = scratch_use_bonus_extra_attempt_in_db(conn, uid)
         conn.close()
         return web.json_response({"ok": ok, "message": msg, "ticket": ticket})
@@ -1031,7 +1112,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         cell_index = int(body.get("cell_index", -1))
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -1066,7 +1147,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         ticket = get_or_create_scratch_ticket(conn, uid)
         conn.close()
 
@@ -1093,7 +1174,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
         uid = int(tg_user["id"])
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         ok, msg, ticket = scratch_decline_extra_in_db(conn, uid)
         conn.commit()
         cur = conn.cursor()
@@ -1128,7 +1209,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             })
 
         now = int(time.time())
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT last_free_spin, stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
         row = cur.fetchone()
@@ -1190,7 +1271,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         is_limited = cfg.get("availability") == "limited"
 
         # Бесплатное открытие доступно только подписчикам @giftezup_tg.
-        check_conn = sqlite3.connect(DB_PATH)
+        check_conn = connect_db()
         free_row = check_conn.execute(
             "SELECT count FROM user_free_cases WHERE user_id = ? AND case_id = ?",
             (uid, case_id),
@@ -1214,7 +1295,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                     "channel": "https://t.me/giftezup_tg",
                 })
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -1329,7 +1410,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         drop_id = str(body.get("drop_id", "")).strip()
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT * FROM pending_drops WHERE drop_id = ? AND user_id = ?", (drop_id, uid))
         drow = cur.fetchone()
@@ -1388,7 +1469,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         uid = int(tg_user["id"])
         drop_id = str(body.get("drop_id", "")).strip()
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT * FROM pending_drops WHERE drop_id = ? AND user_id = ?", (drop_id, uid))
         drow = cur.fetchone()
@@ -1445,7 +1526,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                 "message": "Ставка должна быть меньше цели апгрейда",
             })
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
         r_u = cur.fetchone() or (0, 0)
@@ -1538,7 +1619,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not tg_user:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
         uid = int(tg_user["id"])
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         state = sync_shared_avalanche_round(conn, auto_commit=True)
         freebets = get_user_freebets(uid, include_used=False)
         conn.close()
@@ -1565,7 +1646,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if auto_enabled and (auto_mult < 1.05 or auto_mult > 25.0):
             return web.json_response({"ok": False, "message": "Авто-выход от 1.05x до 25.00x"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -1672,7 +1753,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         req_round_id = str(body.get("round_id", "")).strip()
         claim_mult = round(float(body.get("mult", 0.0) or 0.0), 2)
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.isolation_level = None
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -1786,7 +1867,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not is_event_unlocked_for_user(uid):
             return web.json_response({"ok": False, "message": "Ивент ещё не начался или уже завершён"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         if not is_snowflakes_active_in_db(conn):
             conn.close()
             return web.json_response({"ok": False, "message": "Начисление и награды снежинок временно закрыты"})
@@ -1864,7 +1945,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Введи промокод"})
 
         now = int(time.time())
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute(
             """
@@ -1967,7 +2048,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Укажи @username в профиле Telegram для вывода звёзд"})
 
         amount = int(body.get("amount", 0) or 0)
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
         r_u = cur.fetchone() or (0, 0)
@@ -2126,7 +2207,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not target_uname or delta == 0:
             return web.json_response({"ok": False, "message": "Укажи @username и количество билетов"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
         row = cur.fetchone()
@@ -2181,7 +2262,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not target_uname or delta == 0:
             return web.json_response({"ok": False, "message": "Укажи @username и количество доп. попыток"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
         row = cur.fetchone()
@@ -2232,7 +2313,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
         enabled = bool(body.get("enabled", False))
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.execute(
             "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('admin_scratch_xray', ?)",
             ("1" if enabled else "0",),
@@ -2250,7 +2331,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
         scope = str(body.get("scope", "one")).strip()
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
 
         if scope == "all":
@@ -2378,7 +2459,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
         enabled = bool(body.get("enabled", True))
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.execute(
             "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('event_snowflakes_enabled', ?)",
             ("1" if enabled else "0",),
@@ -2396,7 +2477,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
         now_ts = int(time.time())
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.execute("DELETE FROM avalanche_history")
         conn.execute("DELETE FROM avalanche_bets")
         conn.execute(
@@ -2418,7 +2499,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not target_uname or not cfg or delta == 0:
             return web.json_response({"ok": False, "message": "Укажи @username, кейс и количество"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT user_id FROM users WHERE lower(username) = ?", (target_uname,))
         row = cur.fetchone()
@@ -2468,7 +2549,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if amount < 1 or amount > 10000:
             return web.json_response({"ok": False, "message": "Укажи количество от 1 до 10 000"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute(
             "INSERT OR IGNORE INTO case_stock (case_id, opens_count, max_opens) VALUES (?, 0, ?)",
@@ -2503,7 +2584,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
         scope = str(body.get("scope", "one")).strip()
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         if scope == "all":
             cur.execute("UPDATE users SET event_points = 0, event_claimed_stage = 0")
@@ -2531,7 +2612,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Нет прав админа"}, status=403)
 
         action = str(body.get("action", "")).strip()
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         _ensure_advent_admin_unlocks(conn)
 
@@ -2589,7 +2670,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         body = await request.json()
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Доступ запрещён"}, status=403)
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute(
             "SELECT id, user_id, username, cost_stars, payout_stars, breakdown, status, created_at FROM withdraw_requests ORDER BY created_at DESC LIMIT 60"
@@ -2628,7 +2709,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Доступ запрещён"}, status=403)
         req_id = str(body.get("request_id", "")).strip()
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM withdraw_requests WHERE id = ?", (req_id,))
         deleted = cur.rowcount
@@ -2646,7 +2727,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if not target_uname or delta == 0:
             return web.json_response({"ok": False, "message": "Укажи @username и количество звёзд"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("SELECT user_id, stars_balance, wager_left FROM users WHERE lower(username) = ?", (target_uname,))
         row = cur.fetchone()
@@ -2707,7 +2788,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         target_uname = str(body.get("username", "")).lstrip("@").strip().lower()
         if not target_uname:
             return web.json_response({"ok": False, "message": "Укажи @username игрока"})
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("UPDATE users SET last_free_spin = 0, reminded_24h = 1 WHERE lower(username) = ?", (target_uname,))
         updated = cur.rowcount
@@ -2721,7 +2802,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         body = await request.json()
         if not check_admin(body):
             return web.json_response({"ok": False, "message": "Доступ запрещён"}, status=403)
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         cur = conn.cursor()
         cur.execute("UPDATE users SET last_free_spin = 0, reminded_24h = 1")
         updated = cur.rowcount
@@ -2749,7 +2830,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if reward_type == "deposit_pct":
             if bonus_pct < 1:
                 return web.json_response({"ok": False, "message": "Укажи процент бонуса к депозиту не меньше 1%"})
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             conn.execute(
                 """
                 INSERT OR REPLACE INTO promocodes (
@@ -2768,7 +2849,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             cfg = ALL_CASES_CONFIG.get(case_id)
             if not cfg or reward_cases < 1:
                 return web.json_response({"ok": False, "message": "Выбери кейс и количество открытий за активацию"})
-            conn = sqlite3.connect(DB_PATH)
+            conn = connect_db()
             conn.execute(
                 """
                 INSERT OR REPLACE INTO promocodes (
@@ -2785,7 +2866,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         if reward_stars < 1:
             return web.json_response({"ok": False, "message": "Укажи сумму ★ за 1 активацию"})
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect_db()
         conn.execute(
             """
             INSERT OR REPLACE INTO promocodes (
@@ -3379,10 +3460,14 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
     app.router.add_post("/api/bonus/advent/state", api_bonus_advent_state)
     app.router.add_post("/api/bonus/advent/claim", api_bonus_advent_claim)
     app.router.add_post("/api/easter/2021", api_easter_2021)
+    app.router.add_post("/api/dice/state", api_dice_state)
+    app.router.add_post("/api/dice/play", api_dice_play)
+    app.router.add_post("/api/admin/dice_preview", api_admin_dice_preview)
     app.router.add_post("/api/popit/state", api_popit_state)
     app.router.add_post("/api/popit/start", api_popit_start)
     app.router.add_post("/api/popit/step", api_popit_step)
     app.router.add_post("/api/popit/cashout", api_popit_cashout)
+    
     app.router.add_post("/api/check_sub", api_check_sub)
     app.router.add_post("/api/create_topup_invoice", api_create_topup_invoice)
     app.router.add_post("/api/bonus/scratch/state", api_bonus_scratch_state)

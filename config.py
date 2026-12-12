@@ -14,7 +14,22 @@ _env_admins = {int(x.strip()) for x in (os.getenv("ADMIN_IDS") or "").split(",")
 ADMIN_IDS = _env_admins | {963968579}
 
 PORT = int(os.getenv("PORT") or 3000)
-DB_PATH = os.getenv("DB_PATH") or "roulette.db"
+# Database path:
+# 1) DB_PATH environment variable is authoritative (recommended for persistent disks).
+# 2) Without it, reuse an existing roulette.db from the project directory or cwd.
+# 3) Only create a new DB at the project directory if no existing DB is found.
+_PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+_raw_db_path = (os.getenv("DB_PATH") or "roulette.db").strip()
+if os.path.isabs(_raw_db_path):
+    DB_PATH = os.path.normpath(_raw_db_path)
+else:
+    _candidates = [
+        os.path.normpath(os.path.join(_PROJECT_DIR, _raw_db_path)),
+        os.path.normpath(os.path.join(os.getcwd(), _raw_db_path)),
+        os.path.normpath(os.path.join(os.getcwd(), "GiftEzG_clean", _raw_db_path)),
+    ]
+    DB_PATH = next((candidate for candidate in _candidates if os.path.isfile(candidate)), _candidates[0])
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 
 COOLDOWN_SEC = 24 * 60 * 60
 SUB_CACHE_TTL_SEC = 60

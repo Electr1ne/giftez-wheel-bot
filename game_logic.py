@@ -18,7 +18,7 @@ from config import (
     SCRATCH_FREE_ATTEMPTS,
     EVENT_STAGES,
 )
-from db import _parse_badges_raw, is_case_visible_for_user, is_event_unlocked_for_user
+from db import connect_db, _parse_badges_raw, is_case_visible_for_user, is_event_unlocked_for_user
 
 POPIT_GRID_LIMITS = {
     3: {"cells": 9, "min_bombs": 1, "max_bombs": 8},
@@ -1066,3 +1066,5 @@ def popit_cashout_in_db(conn: sqlite3.Connection, uid: int) -> tuple[bool, str, 
         (payout, int(uid)),
     )
     return True, f"Забрано +{payout} ★ ({cur_mult:.2f}x)!", get_popit_state_in_db(conn, uid)
+
+

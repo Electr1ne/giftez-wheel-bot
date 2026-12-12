@@ -16,6 +16,14 @@ from config import (
     POPIT_RELEASE_TS,
 )
 
+def connect_db() -> sqlite3.Connection:
+    """Open the configured database with sane wait limits for concurrent API requests."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
 IDEA_COOLDOWN_NORMAL_SEC = 30 * 60
 IDEA_COOLDOWN_REJECTED_SEC = 24 * 60 * 60
 
@@ -87,7 +95,10 @@ def get_msk_day_bounds_ts(iso_date: str) -> tuple[int, int]:
 
 
 def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH)
+    # WAL improves reliability when the web API and background workers access SQLite together.
+    conn = connect_db()
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     cur = conn.cursor()
 
     cur.execute("""
@@ -139,6 +150,8 @@ def init_db() -> None:
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('admin_scratch_xray', '0')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('popit_preview_admin', '0')")
     cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('popit_preview_public', '0')")
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('dice_preview_admin', '0')")
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('dice_preview_public', '0')")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS popit_games (
@@ -404,7 +417,7 @@ def init_db() -> None:
 
 
 def get_user_freebets(user_id: int, include_used: bool = False) -> list[dict]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     if include_used:
         cur.execute(
@@ -477,7 +490,7 @@ def grant_user_freebet(
 
 
 def get_system_modes() -> dict:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         """
@@ -485,7 +498,8 @@ def get_system_modes() -> dict:
         WHERE key IN (
             'maintenance_mode', 'update_mode', 'ui_public_version',
             'ui_admin_version', 'event_snowflakes_enabled', 'avalanche_history_reset_at',
-            'admin_scratch_xray', 'popit_preview_admin', 'popit_preview_public'
+            'admin_scratch_xray', 'popit_preview_admin', 'popit_preview_public',
+            'dice_preview_admin', 'dice_preview_public'
         )
         """
     )
@@ -501,6 +515,8 @@ def get_system_modes() -> dict:
         "admin_scratch_xray": rows.get("admin_scratch_xray", "0") == "1",
         "popit_preview_admin": rows.get("popit_preview_admin", "0") == "1",
         "popit_preview_public": rows.get("popit_preview_public", "0") == "1",
+        "dice_preview_admin": rows.get("dice_preview_admin", "0") == "1",
+        "dice_preview_public": rows.get("dice_preview_public", "0") == "1",
     }
 
 
@@ -508,7 +524,7 @@ def set_system_mode(mode: str, enabled: bool) -> dict:
     key_map = {"maintenance": "maintenance_mode", "update": "update_mode"}
     if mode not in key_map:
         raise ValueError("Invalid mode")
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
         (key_map[mode], "1" if enabled else "0"),
@@ -522,7 +538,7 @@ def set_popit_preview(scope: str, enabled: bool) -> dict:
     if scope not in ("admin", "public"):
         raise ValueError("Invalid preview scope")
     db_key = "popit_preview_admin" if scope == "admin" else "popit_preview_public"
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
         (db_key, "1" if enabled else "0"),
@@ -530,6 +546,25 @@ def set_popit_preview(scope: str, enabled: bool) -> dict:
     conn.commit()
     conn.close()
     return get_system_modes()
+
+
+def set_dice_preview(scope: str, enabled: bool) -> dict:
+    if scope not in ("admin", "public"):
+        raise ValueError("Invalid preview scope")
+    db_key = "dice_preview_admin" if scope == "admin" else "dice_preview_public"
+    conn = connect_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+        (db_key, "1" if enabled else "0"),
+    )
+    conn.commit()
+    conn.close()
+    return get_system_modes()
+
+
+def is_dice_unlocked_for_user(uid: int, modes: dict | None = None) -> bool:
+    m = modes or get_system_modes()
+    return bool(m.get("dice_preview_public", False) or (int(uid) in ADMIN_IDS and m.get("dice_preview_admin", False)))
 
 
 def is_preview_unlocked_for_user(uid: int, modes: dict | None = None) -> bool:
@@ -545,11 +580,12 @@ def is_preview_unlocked_for_user(uid: int, modes: dict | None = None) -> bool:
     return False
 
 
+
 def set_ui_version(scope: str, version: str) -> dict:
     if scope not in ("public", "admin") or version not in ("v1", "v2"):
         raise ValueError("Invalid ui version params")
     db_key = "ui_public_version" if scope == "public" else "ui_admin_version"
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (db_key, version))
     conn.commit()
     conn.close()
@@ -607,7 +643,7 @@ def _parse_badges_raw(raw: str | None) -> list[str]:
 
 
 def get_user_badges(user_id: int) -> list[str]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute("SELECT COALESCE(badges_json, '[]') FROM users WHERE user_id = ?", (int(user_id),))
     row = cur.fetchone()
@@ -621,7 +657,7 @@ def award_user_badge(
     deadline_ts: int = EASTER_2021_DEADLINE_TS,
 ) -> tuple[str, list[str]]:
     now = int(time.time())
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute("SELECT COALESCE(badges_json, '[]') FROM users WHERE user_id = ?", (int(user_id),))
     row = cur.fetchone()
@@ -646,7 +682,7 @@ def award_user_badge(
 
 
 def revoke_user_badge(user_id: int, badge_id: str = EASTER_2021_BADGE_ID) -> list[str]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute("SELECT COALESCE(badges_json, '[]') FROM users WHERE user_id = ?", (int(user_id),))
     row = cur.fetchone()
@@ -662,7 +698,7 @@ def revoke_user_badge(user_id: int, badge_id: str = EASTER_2021_BADGE_ID) -> lis
 
 def ensure_user(user_id: int, username: str, first_name: str) -> None:
     clean_uname = (username or "").lstrip("@").strip()
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
     row = cur.fetchone()
@@ -688,7 +724,7 @@ def ensure_user(user_id: int, username: str, first_name: str) -> None:
 
 
 def get_all_user_ids() -> list[int]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute("SELECT user_id FROM users")
     rows = [int(r[0]) for r in cur.fetchall()]
@@ -742,7 +778,7 @@ def check_admin(body: dict) -> int | None:
 
 
 def mark_request_done(req_id: str) -> tuple[bool, bool, tuple | None]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         "SELECT user_id, cost_stars, payout_stars, breakdown, username, status FROM withdraw_requests WHERE id = ?",
@@ -796,7 +832,7 @@ def get_user_idea_cooldown(user_id: int, now_ts: int | None = None) -> dict:
         return {"can_submit": True, "next_allowed_at": 0, "cooldown_reason": ""}
 
     now = now_ts if now_ts is not None else int(time.time())
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         """
@@ -847,7 +883,7 @@ def create_user_idea(
 ) -> dict:
     now = int(time.time())
     clean_uname = (username or "").lstrip("@").strip()
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         """
@@ -877,7 +913,7 @@ def create_user_idea(
 
 
 def get_user_ideas(user_id: int, limit: int = 30) -> list[dict]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         """
@@ -897,7 +933,7 @@ def get_user_ideas(user_id: int, limit: int = 30) -> list[dict]:
 
 
 def get_idea_by_id(idea_id: int) -> dict | None:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute(
         """
@@ -915,7 +951,7 @@ def get_idea_by_id(idea_id: int) -> dict | None:
 
 
 def get_admin_ideas(status_filter: str = "all", limit: int = 100) -> list[dict]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     if status_filter in ("pending", "accepted", "rejected"):
         cur.execute(
@@ -963,7 +999,7 @@ def review_user_idea(
     eta_val = normalize_idea_eta(eta_updates) if decision == "accepted" else ""
     reason_val = (reject_reason or "").strip()[:400] if decision == "rejected" else ""
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     conn.isolation_level = None
     cur = conn.cursor()
     cur.execute("BEGIN IMMEDIATE")
@@ -1045,7 +1081,7 @@ def delete_or_hide_user_idea(idea_id: int, scope: str) -> tuple[bool, str]:
     if scope not in ("admin", "user", "both"):
         return False, "Неверный режим удаления"
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect_db()
     cur = conn.cursor()
     cur.execute("SELECT hidden_admin, hidden_user FROM user_ideas WHERE id = ?", (idea_id,))
     row = cur.fetchone()
