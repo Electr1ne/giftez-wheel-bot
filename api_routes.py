@@ -3138,7 +3138,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         omega = 0.0
         omega_target = 0.0
         next_change = 0.0
-        base_speed = random.uniform(1000.0, 1300.0)
+        base_speed = random.uniform(5000.0, 6500.0)
         wobble_freq = random.uniform(1.6, 2.8)
         wobble_phase = random.random() * tau
         wobble_amp = random.uniform(0.05, 0.10)
@@ -3157,15 +3157,15 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             omega += max(-1.1 * dt, min(1.1 * dt, omega_target - omega))
             heading += omega * dt
 
-            ramp = smooth(t / 0.2)
-            brake = (1.0 - p) ** 2
+            ramp = smooth(t / 0.05)
+            brake = (1.0 - p) ** 2.4
             wobble = 1.0 + wobble_amp * math.sin(t * wobble_freq + wobble_phase)
             speed = base_speed * ramp * brake * wobble
 
             # Два подшага на кадр, отражения обрабатываются без изменения угловой скорости.
-            for _ in range(2):
-                x += math.cos(heading) * speed * dt / 2.0
-                y += math.sin(heading) * speed * dt / 2.0
+            for _ in range(8):
+                x += math.cos(heading) * speed * dt / 8.0
+                y += math.sin(heading) * speed * dt / 8.0
                 if x < minimum:
                     x = 2 * minimum - x
                     heading = math.pi - heading
@@ -3262,6 +3262,21 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
                     ).fetchall()
 
         total = sum(int(b["amount"]) for b in bets)
+        # Одиночная реальная ставка без соперника: через ожидание возвращаем звёзды,
+        # иначе они зависают в раунде навсегда (например, если бот выключен).
+        real_bets = [b for b in bets if int(b["user_id"]) > 0]
+        if status == "waiting" and len(real_bets) == 1 and len(bets) == 1 and row["waiting_since"] is not None:
+            bot_cfg_refund = arena_bot_settings(conn)
+            wait_limit = max(60.0, float(bot_cfg_refund["wait_seconds"])) if bot_cfg_refund["enabled"] else 60.0
+            if now - float(row["waiting_since"]) >= wait_limit:
+                refund = real_bets[0]
+                conn.execute(
+                    "UPDATE users SET stars_balance=stars_balance+? WHERE user_id=?",
+                    (int(refund["amount"]), int(refund["user_id"]))
+                )
+                conn.execute("DELETE FROM arena_bets WHERE round_id=?", (int(row["round_id"]),))
+                conn.execute("UPDATE arena_round SET waiting_since=NULL WHERE id=1")
+                return conn.execute("SELECT * FROM arena_round WHERE id=1").fetchone()
         if status == "waiting" and len(bets) >= 2:
             conn.execute("UPDATE arena_round SET status='open', ends_at=?, waiting_since=NULL WHERE id=1", (now + 10,))
         elif status == "open" and now >= row["ends_at"]:
@@ -3285,7 +3300,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             winner = arena_sector_winner(bets, route_points, row["round_id"])
             winner_uid = int(winner["user_id"]) if winner else None
             winner_name = (winner["name"] or "Игрок") if winner else "Игрок"
-            pot = int(row["pot"] or total)
+            # Бот ставит виртуально: в банк победителя входят только реальные ставки.
+            pot = sum(int(b["amount"]) for b in bets if int(b["user_id"]) > 0)
             if winner_uid and winner_uid > 0 and pot:
                 conn.execute(
                     "UPDATE users SET stars_balance=stars_balance+?, wager_left=wager_left+? WHERE user_id=?",
@@ -3540,6 +3556,29 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
     app.router.add_get("/api/avatar/{user_id}", api_telegram_avatar)
     app.router.add_post("/api/arena/state", api_arena_state)
     app.router.add_post("/api/arena/bet", api_arena_bet)
+
+    # Фоновый расчёт раунда: выплаты и возвраты происходят по таймеру сервера,
+    # даже если ни один игрок не открыл арену после окончания раунда.
+    async def arena_background_loop(app_ref):
+        async def _tick_forever():
+            while True:
+                try:
+                    conn = arena_connect()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        arena_advance(conn, time.time())
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+                except Exception as exc:
+                    print(f"[arena] фоновый расчёт не выполнен: {exc}", flush=True)
+                await asyncio.sleep(1.0)
+        app_ref["arena_tick_task"] = asyncio.create_task(_tick_forever())
+
+    app.on_startup.append(arena_background_loop)
     # Ошибки из приложения (фронтенд) пишутся в консоль сервера (без личных сообщений).
     _client_err_state = {"last": 0.0, "hour_start": 0.0, "hour_count": 0}
 
