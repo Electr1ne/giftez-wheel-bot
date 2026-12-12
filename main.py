@@ -471,7 +471,11 @@ async def on_startup(app: web.Application) -> None:
     init_db()
     # Do not let a second worker repeatedly call getUpdates with the same token.
     if acquire_polling_lock():
-        await bot.delete_webhook(drop_pending_updates=False)
+        # Сбой Telegram API при старте не должен ронять весь HTTP-сервер (иначе фронт получает «ошибка связи»).
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+        except Exception as exc:
+            print(f"[startup] delete_webhook не выполнен, продолжаем без него: {exc}")
         app["bot_task"] = asyncio.create_task(
             dp.start_polling(
                 bot,
@@ -513,11 +517,19 @@ def create_app() -> web.Application:
             integrity = conn.execute("PRAGMA quick_check").fetchone()
             users_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             ok = bool(integrity and integrity[0] == "ok")
+            total_stars = conn.execute("SELECT COALESCE(SUM(stars_balance), 0) FROM users").fetchone()[0]
+            st = os.stat(DB_PATH) if os.path.isfile(DB_PATH) else None
             return web.json_response({
                 "ok": ok,
                 "service": "giftezup",
                 "database": "ok" if ok else "error",
                 "users_count": int(users_count),
+                "total_stars_balance": int(total_stars),
+                "db_path": DB_PATH,
+                "db_size_bytes": st.st_size if st else None,
+                "db_modified_ts": int(st.st_mtime) if st else None,
+                "pid": os.getpid(),
+                "host": os.uname().nodename,
             }, status=200 if ok else 500)
         except Exception as exc:
             print(f"[health] Database check failed: {exc}")

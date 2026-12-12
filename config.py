@@ -31,6 +31,11 @@ else:
     ]
     DB_PATH = next((candidate for candidate in _candidates if os.path.isfile(candidate)), _candidates[0])
 os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+if not os.path.isfile(DB_PATH):
+    print(f"[config] ВНИМАНИЕ: файл БД не найден, будет создана ПУСТАЯ база: {DB_PATH}. "
+          f"Балансы и данные пропали бы. Проверь DB_PATH в настройках хостинга.")
+else:
+    print(f"[config] Используется БД: {DB_PATH} (размер {os.path.getsize(DB_PATH)} байт)")
 
 COOLDOWN_SEC = 24 * 60 * 60
 SUB_CACHE_TTL_SEC = 60
