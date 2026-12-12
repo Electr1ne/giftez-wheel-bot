@@ -469,6 +469,13 @@ async def on_admin_done_claim(callback: CallbackQuery) -> None:
 
 async def on_startup(app: web.Application) -> None:
     init_db()
+    # Показываем, какой бот реально запущен. Приложение открывается из конкретного бота,
+    # и если токен на сервере от другого бота, авторизация Mini App не пройдёт.
+    try:
+        me = await bot.get_me()
+        print(f"[bot] Запущен бот: @{me.username} (id {me.id}). Открывать приложение нужно из него.", flush=True)
+    except Exception as exc:
+        print(f"[bot] Не удалось получить данные бота (проверь BOT_TOKEN): {exc}", flush=True)
     # Do not let a second worker repeatedly call getUpdates with the same token.
     if acquire_polling_lock():
         # Сбой Telegram API при старте не должен ронять весь HTTP-сервер (иначе фронт получает «ошибка связи»).
