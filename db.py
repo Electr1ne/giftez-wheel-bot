@@ -21,6 +21,7 @@ def connect_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -99,6 +100,12 @@ def init_db() -> None:
     conn = connect_db()
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA wal_autocheckpoint = 1000")
+    integrity = conn.execute("PRAGMA quick_check").fetchone()
+    if not integrity or str(integrity[0]).lower() != "ok":
+        conn.close()
+        raise RuntimeError(f"SQLite integrity check failed for {DB_PATH}: {integrity}")
+    print(f"[database] SQLite ready: {DB_PATH} | integrity={integrity[0]} | journal=WAL")
     cur = conn.cursor()
 
     cur.execute("""
@@ -524,7 +531,7 @@ def set_system_mode(mode: str, enabled: bool) -> dict:
     key_map = {"maintenance": "maintenance_mode", "update": "update_mode"}
     if mode not in key_map:
         raise ValueError("Invalid mode")
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = connect_db()
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
         (key_map[mode], "1" if enabled else "0"),

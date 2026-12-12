@@ -1210,37 +1210,51 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
         now = int(time.time())
         conn = connect_db()
+        conn.isolation_level = None
         cur = conn.cursor()
-        cur.execute("SELECT last_free_spin, stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
-        row = cur.fetchone()
-        last_free = int(row[0]) if row else 0
-        stars_balance = int(row[1]) if row else 0
-        wager_left = int(row[2]) if row else 0
+        try:
+            # Блокируем запись до проверки таймера: два параллельных запроса
+            # больше не смогут выдать два ежедневных дропа одному игроку.
+            cur.execute("BEGIN IMMEDIATE")
+            cur.execute("SELECT last_free_spin, stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            row = cur.fetchone()
+            if not row:
+                raise RuntimeError("Профиль пользователя не найден")
+            last_free = int(row[0] or 0)
+            stars_balance = int(row[1] or 0)
+            wager_left = int(row[2] or 0)
 
-        if last_free > 0 and (now - last_free) < COOLDOWN_SEC:
+            if last_free > 0 and (now - last_free) < COOLDOWN_SEC:
+                next_spin_at = last_free + COOLDOWN_SEC
+                cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({
+                    "ok": False,
+                    "error": "cooldown",
+                    "next_spin_at": next_spin_at,
+                    "message": "Ежедневный кейс ещё на перезарядке",
+                })
+
+            drop = roll_from_pool(DAILY_POOL)
+            balances = compute_user_balances(stars_balance + int(drop["stars_amount"]), wager_left)
+            cur.execute(
+                """
+                UPDATE users
+                SET last_free_spin = ?, reminded_24h = 0, stars_balance = ?, wager_left = ?, total_spins = total_spins + 1
+                WHERE user_id = ?
+                """,
+                (now, balances["stars_balance"], balances["wager_left"], uid),
+            )
+            add_event_points(conn, uid, 2)
+            cur.execute("COMMIT")
+        except Exception as error:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
             conn.close()
-            return web.json_response({
-                "ok": False,
-                "error": "cooldown",
-                "next_spin_at": last_free + COOLDOWN_SEC,
-                "message": "Ежедневный кейс ещё на перезарядке",
-            })
+            print(f"[spin_daily] DB error for user {uid}: {error}")
+            return web.json_response({"ok": False, "message": "Не удалось открыть ежедневный кейс. Попробуй ещё раз."}, status=503)
 
-        drop = roll_from_pool(DAILY_POOL)
-        balances = compute_user_balances(stars_balance + int(drop["stars_amount"]), wager_left)
-        cur.execute(
-            """
-            UPDATE users
-            SET last_free_spin = ?, reminded_24h = 0, stars_balance = ?, wager_left = ?, total_spins = total_spins + 1
-            WHERE user_id = ?
-            """,
-            (now, balances["stars_balance"], balances["wager_left"], uid),
-        )
-        # Ежедневный кейс тоже даёт снежинки, но после получения всех этапов начисление прекращается.
-        add_event_points(conn, uid, 2)
-        conn.commit()
         conn.close()
-
         return web.json_response({
             "ok": True,
             "drop": drop,
@@ -1409,46 +1423,58 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
 
         uid = int(tg_user["id"])
         drop_id = str(body.get("drop_id", "")).strip()
-
         conn = connect_db()
+        conn.isolation_level = None
         cur = conn.cursor()
-        cur.execute("SELECT * FROM pending_drops WHERE drop_id = ? AND user_id = ?", (drop_id, uid))
-        drow = cur.fetchone()
-        if not drow:
+        try:
+            cur.execute("BEGIN IMMEDIATE")
+            cur.execute("SELECT * FROM pending_drops WHERE drop_id = ? AND user_id = ?", (drop_id, uid))
+            drow = cur.fetchone()
+            if not drow:
+                cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({"ok": False, "message": "Дроп уже зафиксирован или не найден"})
+
+            case_id = drow[2]
+            cfg = ALL_CASES_CONFIG.get(case_id)
+            if not cfg or not cfg.get("reroll_allowed", True):
+                cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({"ok": False, "message": "Перекрут для этого кейса отключён"})
+
+            reroll_price = int(cfg["reroll_price"])
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_u = cur.fetchone() or (0, 0)
+            bal, wag = int(r_u[0]), int(r_u[1])
+            if bal < reroll_price:
+                cur.execute("ROLLBACK")
+                conn.close()
+                return web.json_response({"ok": False, "message": f"Для перекрута нужно {reroll_price} ★"})
+
+            new_bal = bal - reroll_price
+            new_wag = max(0, wag - reroll_price)
+            cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_bal, new_wag, uid))
+            add_event_points_from_stars(conn, uid, reroll_price)
+            new_drop = roll_from_pool(cfg["pool"])
+            cur.execute(
+                """
+                UPDATE pending_drops
+                SET drop_type = ?, gift_id = ?, stars_amount = ?, label = ?, icon = ?, rerolled = rerolled + 1
+                WHERE drop_id = ? AND user_id = ?
+                """,
+                (new_drop["drop_type"], new_drop["gift_id"], int(new_drop["stars_amount"]), new_drop["label"], new_drop["icon"], drop_id, uid),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("Pending drop changed during reroll")
+            cur.execute("COMMIT")
+        except Exception as error:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
             conn.close()
-            return web.json_response({"ok": False, "message": "Дроп уже зафиксирован или не найден"})
+            print(f"[reroll_case_drop] DB error for user {uid}: {error}")
+            return web.json_response({"ok": False, "message": "Не удалось выполнить перекрут. Попробуй ещё раз."}, status=503)
 
-        case_id = drow[2]
-        cfg = ALL_CASES_CONFIG.get(case_id)
-        if not cfg or not cfg.get("reroll_allowed", True):
-            conn.close()
-            return web.json_response({"ok": False, "message": "Перекрут для этого кейса отключён"})
-
-        reroll_price = int(cfg["reroll_price"])
-        cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
-        r_u = cur.fetchone() or (0, 0)
-        bal, wag = int(r_u[0]), int(r_u[1])
-        if bal < reroll_price:
-            conn.close()
-            return web.json_response({"ok": False, "message": f"Для перекрута нужно {reroll_price} ★"})
-
-        new_bal = bal - reroll_price
-        new_wag = max(0, wag - reroll_price)
-        cur.execute("UPDATE users SET stars_balance = ?, wager_left = ? WHERE user_id = ?", (new_bal, new_wag, uid))
-        add_event_points_from_stars(conn, uid, reroll_price)
-
-        new_drop = roll_from_pool(cfg["pool"])
-        cur.execute(
-            """
-            UPDATE pending_drops
-            SET drop_type = ?, gift_id = ?, stars_amount = ?, label = ?, icon = ?, rerolled = rerolled + 1
-            WHERE drop_id = ?
-            """,
-            (new_drop["drop_type"], new_drop["gift_id"], int(new_drop["stars_amount"]), new_drop["label"], new_drop["icon"], drop_id),
-        )
-        conn.commit()
         conn.close()
-
         balances = compute_user_balances(new_bal, new_wag)
         return web.json_response({
             "ok": True,
@@ -1470,14 +1496,23 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         drop_id = str(body.get("drop_id", "")).strip()
 
         conn = connect_db()
+        conn.isolation_level = None
         cur = conn.cursor()
-        cur.execute("SELECT * FROM pending_drops WHERE drop_id = ? AND user_id = ?", (drop_id, uid))
-        drow = cur.fetchone()
-        if drow:
-            finalize_pending_drop_in_db(conn, drow)
-            conn.commit()
-        cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
-        r_u = cur.fetchone() or (0, 0)
+        try:
+            cur.execute("BEGIN IMMEDIATE")
+            cur.execute("SELECT * FROM pending_drops WHERE drop_id = ? AND user_id = ?", (drop_id, uid))
+            drow = cur.fetchone()
+            if drow:
+                finalize_pending_drop_in_db(conn, drow)
+            cur.execute("SELECT stars_balance, wager_left FROM users WHERE user_id = ?", (uid,))
+            r_u = cur.fetchone() or (0, 0)
+            cur.execute("COMMIT")
+        except Exception as error:
+            if conn.in_transaction:
+                cur.execute("ROLLBACK")
+            conn.close()
+            print(f"[accept_case_drop] DB error for user {uid}: {error}")
+            return web.json_response({"ok": False, "message": "Не удалось зачислить награду. Попробуй ещё раз."}, status=503)
         conn.close()
 
         balances = compute_user_balances(int(r_u[0]), int(r_u[1]))
