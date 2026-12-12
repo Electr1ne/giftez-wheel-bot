@@ -353,6 +353,9 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
         body = await request.json()
         tg_user = verify_init_data(body.get("initData", ""))
         if not tg_user:
+            init_len = len(body.get("initData", "") or "")
+            print(f"[auth] /api/state отказ: initData длина={init_len}. Если длина 0 — приложение открыто не из Telegram. "
+                  f"Если >0 — BOT_TOKEN на сервере не от того бота, из которого открыто приложение, либо auth_date старше 3 дней.", flush=True)
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
 
         uid = int(tg_user["id"])
