@@ -359,7 +359,6 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             return web.json_response({"ok": False, "message": "Ошибка авторизации"}, status=401)
 
         uid = int(tg_user["id"])
-        print(f"[open] Открыто приложение: id {uid} @{tg_user.get('username') or '-'} {tg_user.get('first_name') or ''}".rstrip(), flush=True)
         ensure_user(uid, (tg_user.get("username") or "").lstrip("@"), tg_user.get("first_name") or "")
         sub_ok = await is_channel_subscribed(bot, uid, force_refresh=False)
         modes = get_system_modes()
@@ -3495,7 +3494,7 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
     app.router.add_get("/api/avatar/{user_id}", api_telegram_avatar)
     app.router.add_post("/api/arena/state", api_arena_state)
     app.router.add_post("/api/arena/bet", api_arena_bet)
-    # Ошибки из приложения (фронтенд) отправляются в личные сообщения администраторам.
+    # Ошибки из приложения (фронтенд) пишутся в консоль сервера (без личных сообщений).
     _client_err_state = {"last": 0.0, "hour_start": 0.0, "hour_count": 0}
 
     async def api_client_error(request: web.Request) -> web.Response:
@@ -3525,14 +3524,8 @@ def register_api_routes(app: web.Application, bot: Bot) -> None:
             f"Сообщение: {str(body.get('message', ''))[:1000]}\n"
             f"Браузер: {str(body.get('ua', ''))[:300]}"
         )[:3800]
-        sent = 0
-        for admin_id in ADMIN_IDS:
-            try:
-                await bot.send_message(admin_id, text, disable_web_page_preview=True)
-                sent += 1
-            except Exception as exc:
-                print(f"[client_error] не удалось отправить админу {admin_id}: {exc}", flush=True)
-        return web.json_response({"ok": True, "sent": sent})
+        print("[client_error] " + text.replace("\n", " | "), flush=True)
+        return web.json_response({"ok": True})
 
     app.router.add_post("/api/client_error", api_client_error)
     app.router.add_post("/api/state", api_state)

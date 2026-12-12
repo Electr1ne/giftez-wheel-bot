@@ -1,7 +1,6 @@
 import asyncio
 import html
 import sqlite3
-import sys
 import time
 import os
 
@@ -468,54 +467,6 @@ async def on_admin_done_claim(callback: CallbackQuery) -> None:
     await callback.answer("Статус обновлён: Выполнено")
 
 
-# ---- Пересылка логов админам в личные сообщения бота ----
-_pending_logs: list[str] = []
-
-
-class _LogTee:
-    """Пишет вывод в исходный поток и копит строки для отправки админам."""
-
-    def __init__(self, stream):
-        self._stream = stream
-
-    def write(self, data):
-        self._stream.write(data)
-        text = str(data).rstrip("\n")
-        if text.strip():
-            _pending_logs.append(text)
-            if len(_pending_logs) > 500:
-                del _pending_logs[:100]
-        return len(data)
-
-    def flush(self):
-        self._stream.flush()
-
-    def __getattr__(self, name):
-        return getattr(self._stream, name)
-
-
-sys.stdout = _LogTee(sys.stdout)
-sys.stderr = _LogTee(sys.stderr)
-
-
-async def _forward_logs_loop() -> None:
-    """Раз в 3 секунды отправляет накопленные логи всем админам пачкой."""
-    while True:
-        await asyncio.sleep(3)
-        if not _pending_logs:
-            continue
-        lines = _pending_logs[:]
-        del _pending_logs[:len(lines)]
-        text = "\n".join(lines)
-        for i in range(0, len(text), 3500):
-            chunk = "📋 Лог:\n" + text[i:i + 3500]
-            for admin_id in ADMIN_IDS:
-                try:
-                    await bot.send_message(admin_id, chunk, disable_web_page_preview=True)
-                except Exception:
-                    pass
-
-
 async def on_startup(app: web.Application) -> None:
     init_db()
     # Показываем, какой бот реально запущен. Приложение открывается из конкретного бота,
@@ -525,7 +476,6 @@ async def on_startup(app: web.Application) -> None:
         print(f"[bot] Запущен бот: @{me.username} (id {me.id}). Открывать приложение нужно из него.", flush=True)
     except Exception as exc:
         print(f"[bot] Не удалось получить данные бота (проверь BOT_TOKEN): {exc}", flush=True)
-    app["log_forward_task"] = asyncio.create_task(_forward_logs_loop())
     # Do not let a second worker repeatedly call getUpdates with the same token.
     if acquire_polling_lock():
         # Сбой Telegram API при старте не должен ронять весь HTTP-сервер (иначе фронт получает «ошибка связи»).
